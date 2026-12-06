@@ -208,13 +208,13 @@ every push (`.buildkite/pipeline.yml`).
 - [x] `.github/workflows/` runs again on the GitHub mirror (2026-11-22): `CI` on every
   mirrored branch push (except `archive/**`) (Linux, macOS, Windows, forge, node, workspace probes), reported to the
   trail gate as `github-actions`. `Licenses` (cargo deny) runs on the same pushes, outside the gate.
-- [ ] `Native development packages` fails on main on all 3 OSes (2026-11-22, run
+- [x] (fixed on ci/sub-1min, 2026-12-06) `Native development packages` fails on main on all 3 OSes (2026-11-22, run
   44990370735): the packaging tests' source copy lacks the workspace member
   `crates/javelin-node-cloudflare` (`failed to load manifest for workspace member`). It runs
   outside the trail gate.
 - [ ] Trail branches cut before the mirror CI (trails 44 to 49) carry the old main-only `CI`
   trigger, so they get no `github-actions` check until rebased onto main.
-- [ ] `cargo deny` fails on main: RUSTSEC-2026-0459 (C SQLite < 3.54.0, uninitialized
+- [x] (fixed on ci/sub-1min: rusqlite 0.41) `cargo deny` fails on main: RUSTSEC-2026-0459 (C SQLite < 3.54.0, uninitialized
   page-cache memory with a mismatched `-wal`), libsqlite3-sys 0.38.2 via rusqlite 0.40.2.
   Fix: a rusqlite that takes libsqlite3-sys >= 0.39. Found 2026-11-22.
 
@@ -234,8 +234,9 @@ Gate 2 26.2m / 29.4m, Native packaging 29.2m / 38.6m. Numbers and budgets: `docs
   for a 4096-blob push); `Repository::put_objects_as` stores a batch in one. process.rs push
   161 s -> 1 s, receiver 57 s -> 4 s, fetch.rs 45 s -> 4.5 s (fixtures batched), the
   world_changesets property test split per seed (47 s -> 13 s wall).
-- [ ] Remaining slow tests: collision_radar, daily_workflow shell/two-people, parity,
-  corruption flips, attach; split or batch their fixtures.
+- [x] collision_radar (43 -> 8 s) and parity (one test per storage) done.
+- [ ] Remaining slow tests: daily_workflow shell/two-people, corruption flips, attach; split
+  or batch their fixtures (none is on the critical path today: the packager jobs are).
 - [x] Fix capture_upload's Windows flake; drop `continue-on-error` so Windows gates. The tests
   assumed a first upload beats the CLI's 2 s budget; they now wait on completion (60 s budget)
   and keep the real 2 s only where the budget itself is tested.
@@ -249,13 +250,21 @@ Gate 2 26.2m / 29.4m, Native packaging 29.2m / 38.6m. Numbers and budgets: `docs
   timings (EMA, from main); every shard proves it ran exactly its assigned tests.
 - [x] One pipeline per OS (`os.yml`): a matrix `needs` waited for every OS's build.
 - [x] Fold small checks into one job that lists every failure (`tools/ci/checks.sh`).
-- [ ] Diff-based selection for per-push runs; full run before merge; hide-a-change proof.
-- [ ] TS: typecheck, oxlint, fmt, bun test where measured faster.
+- [x] Diff-based selection (`tools/ci/affected.ts`) narrows only the local pre-push hook;
+  every reported run is full. Hide-a-change proof: run 47625395351 failed a change the selector
+  missed; `READ_BY` now covers files tests read at run time (docs/ci.md).
+- [x] TS: `bun check`, `bun fmt --check`, oxlint correctness/suspicious/perf as errors.
 - [x] hk hooks: pre-commit (rustfmt + oxlint staged), pre-push (clippy on changed crates and
   dependents via `tools/ci/affected.ts`): 0.7 s warm, 1.5 s after a CLI edit.
 - [x] Budgets per job: timeout-minutes plus `tools/ci/budget.sh`, checked by `budgets.ts`.
 - [x] AGENTS.md: delete change-detector tests rule; two-week failure log (below).
-- [ ] Sol review of the diff; final before/after numbers from real runs.
+- [x] Sol review: 3 rounds (gpt-6.2-sol); S6 corruption-prefix disputed, S7 deferred.
+- [x] Final numbers: three consecutive green runs on 94b132a, 619-628 s push to last result
+  (docs/ci.md, "Results"). Trail #106.
+- [ ] 1-minute target not reachable on free runners: packager tests build the CLI clean in
+  release (Windows upgrade group p95 615 s). Needs paid larger runners or a cached release
+  build that the packaging tests may trust (a design change to what they prove).
+- [ ] Follow-up (Sol S7): derive the packaging test's source fixture from `build::source_files`.
 
 ## Test failure log (2026-12-06 to 2026-12-20)
 

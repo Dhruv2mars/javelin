@@ -106,6 +106,30 @@ perf categories as errors over the apps, tools, probes and packages. Off, with c
 `no-await-in-loop` (79, sequential by design: probes drive one process at a time),
 `consistent-function-scoping` (20) and `no-shadow` (13), both style refactors for later.
 
+## Results
+
+Three consecutive full runs on 94b132a (47628485937, 47629374779, 47630289521), all green, every
+job including Gate 2 and the native packages. Before: 150 runs, 2026-10-21 to 11-28.
+
+| | Before p50 / p95 | After p50 / p95 |
+|---|---|---|
+| Push to every result (CI) | 22.5 / 29.1 min, without Gate 2 or packages | 10.4 / 10.5 min, everything |
+| Gate 2 | 26.2 / 29.4 min, after landing on main | inside the same run |
+| Native packages | 29.2 / 38.6 min, after landing on main | inside the same run |
+| Billed job minutes per change | 761 (271 + 216 + 274) | 173-184 |
+
+Slowest jobs (p50 / p95 seconds over the three runs): Windows packager tests (upgrade) 573 / 615,
+Windows reproducible build 355 / 467, macOS packager (upgrade) 309 / 431, Windows packager
+(repro) 369 / 427, Windows Gate 2 ReFS controls 208 / 286, Windows test shards 106-163 / 120-176,
+builds 74-113 / 77-114, Checks 26 / 33. 5 of 59 jobs finish within 35 s.
+
+**What is still over the target, and why.** The one-minute target is not reachable on free
+hosted runners. The critical path is the packager tests, which must build the CLI from clean
+sources in release mode (that is what they prove) on 2-4 cores: 4-10 minutes per OS. Next are
+Gate 2 on Windows ReFS (the filesystem itself is slow) and the Windows test shards (a ~45 s setup
+floor: RAM volume, archive download, checkout). The free tier also caps concurrency at 20 jobs
+(5 macOS): two runs at once took 17 min instead of 10.
+
 ## Cost
 
 The repository is public, so standard hosted runners cost nothing. Nothing in this design
