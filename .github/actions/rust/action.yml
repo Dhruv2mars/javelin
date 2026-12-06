@@ -37,8 +37,14 @@ runs:
         for t in $TARGETS; do args+=(--target "$t"); done
         rustup toolchain install "$RUSTUP_TOOLCHAIN" "${args[@]}"
     - name: Compiled dependencies
+      id: deps
       if: inputs.cache != ''
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache }}
         workspaces: ${{ inputs.workspaces }}
+    # tools/ci/budget.sh holds a job to its budget only when its dependency cache was exact.
+    - name: Record whether the dependency cache was exact
+      if: inputs.cache != ''
+      shell: bash
+      run: echo "RUST_CACHE_HIT=${{ steps.deps.outputs.cache-hit || 'false' }}" >> "$GITHUB_ENV"

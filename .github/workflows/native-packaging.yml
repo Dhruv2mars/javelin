@@ -8,6 +8,15 @@ name: Native development packages
 # runner must produce the same binary bytes; download-smoke compares them. docs/ci.md.
 on:
   workflow_call:
+    inputs:
+      os:
+        description: Runner image.
+        type: string
+        required: true
+      budgets:
+        description: JSON object of job budgets in seconds (packager, package, repro, smoke).
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -21,16 +30,9 @@ env:
 jobs:
   # The packager's lints and tests (they build the real CLI with the production command).
   packager:
-    name: Packager tests / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Packager tests
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, budget: 900 }
-          - { os: macos-15, budget: 900 }
-          - { os: windows-2025, budget: 1500 }
     defaults:
       run:
         shell: bash
@@ -67,24 +69,17 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-packager-logs-${{ matrix.os }}-${{ github.run_attempt }}
+          name: native-packager-logs-${{ inputs.os }}-${{ github.run_attempt }}
           path: ci-logs/
           retention-days: 14
           if-no-files-found: warn
       - name: Budget
-        run: tools/ci/budget.sh ${{ matrix.budget }}
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).packager }}
 
   package:
-    name: Package / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Package
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, budget: 360 }
-          - { os: macos-15, budget: 420 }
-          - { os: windows-2025, budget: 600 }
     defaults:
       run:
         shell: bash
@@ -144,7 +139,7 @@ jobs:
       - name: Retain package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-package-${{ matrix.os }}
+          name: native-package-${{ inputs.os }}
           path: work/dist/
           retention-days: 14
           if-no-files-found: error
@@ -152,28 +147,21 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-packaging-logs-${{ matrix.os }}-${{ github.run_attempt }}
+          name: native-packaging-logs-${{ inputs.os }}-${{ github.run_attempt }}
           path: |
             ci-logs/
             work/build/build-record.json
           retention-days: 14
           if-no-files-found: error
       - name: Budget
-        run: tools/ci/budget.sh ${{ matrix.budget }}
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).package }}
 
   # Reproducibility: a second, independent build of the same commit, in a different directory
   # on a different runner. download-smoke requires its binary to match the packaged one.
   repro:
-    name: Reproducible build / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Reproducible build
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, budget: 300 }
-          - { os: macos-15, budget: 360 }
-          - { os: windows-2025, budget: 540 }
     defaults:
       run:
         shell: bash
@@ -203,22 +191,18 @@ jobs:
           cp "$RUNNER_TEMP/elsewhere/build/build-record.json" "$RUNNER_TEMP/repro-build-record.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-repro-${{ matrix.os }}
+          name: native-repro-${{ inputs.os }}
           path: ${{ runner.temp }}/repro-build-record.json
           retention-days: 14
           if-no-files-found: error
       - name: Budget
-        run: other/place/tools/ci/budget.sh ${{ matrix.budget }}
+        run: other/place/tools/ci/budget.sh ${{ fromJSON(inputs.budgets).repro }}
 
   download-smoke:
-    name: Download smoke / ${{ matrix.os }}
+    name: Download smoke
     needs: [package, repro]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 5
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
     defaults:
       run:
         shell: bash
@@ -239,23 +223,23 @@ jobs:
       - name: Download the packaged artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: native-package-${{ matrix.os }}
+          name: native-package-${{ inputs.os }}
           path: downloaded
       - name: Download the packaged build's record
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: native-packaging-logs-${{ matrix.os }}-*
-          path: records
+          name: native-packaging-logs-${{ inputs.os }}-${{ github.run_attempt }}
+          path: records/package
       - name: Download the second build's record
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: native-repro-${{ matrix.os }}
-          path: records/native-repro-${{ matrix.os }}
+          name: native-repro-${{ inputs.os }}
+          path: records/native-repro-${{ inputs.os }}
       - name: Two builds in different directories produced the same binary
         run: |
           mkdir -p ci-logs
-          a=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/native-packaging-logs-*/work/build/build-record.json | grep -o '[0-9a-f]\{64\}')
-          b=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/native-repro-*/repro-build-record.json | grep -o '[0-9a-f]\{64\}')
+          a=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/package/work/build/build-record.json | grep -o '[0-9a-f]\{64\}')
+          b=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/native-repro-${{ inputs.os }}/repro-build-record.json | grep -o '[0-9a-f]\{64\}')
           echo "packaged build: $a" | tee ci-logs/repro.log
           echo "second build:   $b" | tee -a ci-logs/repro.log
           [[ -n $a && $a == "$b" ]] || { echo "::error::the binary is not reproducible here: $a != $b"; exit 1; }
@@ -296,9 +280,9 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-download-smoke-logs-${{ matrix.os }}-${{ github.run_attempt }}
+          name: native-download-smoke-logs-${{ inputs.os }}-${{ github.run_attempt }}
           path: ci-logs/
           retention-days: 14
           if-no-files-found: warn
       - name: Budget
-        run: tools/ci/budget.sh 180
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).smoke }}

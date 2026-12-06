@@ -1,0 +1,40 @@
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+
+// Local hooks (docs/ci.md, "Local hooks"): each under 9 s warm. They narrow feedback to what a
+// change touches; CI still runs everything on every push. Install once with `hk install`.
+
+local rustfmt = new Step {
+  glob = List("**/*.rs")
+  check = "rustfmt --edition 2024 --check {{ files }}"
+  fix = "rustfmt --edition 2024 {{ files }}"
+}
+
+local oxlint = new Step {
+  glob = List("**/*.ts", "**/*.tsx", "**/*.js", "**/*.mjs")
+  check = "bunx --bun oxlint@1 -c .oxlintrc.json --deny-warnings {{ files }}"
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps {
+      ["rustfmt"] = rustfmt
+      ["oxlint"] = oxlint
+    }
+  }
+  ["pre-push"] {
+    steps {
+      // clippy -D warnings on the crates the branch changed and everything that depends on them.
+      ["clippy"] {
+        check = "tools/ci/pre-push.sh"
+      }
+    }
+  }
+  ["check"] {
+    steps {
+      ["rustfmt"] = rustfmt
+      ["oxlint"] = oxlint
+    }
+  }
+}

@@ -1,0 +1,385 @@
+name: OS pipeline
+
+# One operating system's share of every CI run; ci.yml calls it once per OS so no OS waits on
+# another's build. Build once (tests linted by clippy as they compile) -> timing-balanced test
+# shards; the release build -> the filesystem jobs and Gate 2; the native packages. docs/ci.md.
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: Runner image.
+        type: string
+        required: true
+      label:
+        description: runner.os of that image (Linux, macOS, Windows), for caches and artifacts.
+        type: string
+        required: true
+      shards:
+        description: JSON array of test shard numbers, 0..n-1.
+        type: string
+        required: true
+      workspace:
+        description: JSON include list of filesystem jobs ({fs, expect}).
+        type: string
+        default: '[]'
+      gate2:
+        description: JSON include list of Gate 2 filesystems (see gate2.yml).
+        type: string
+        required: true
+      budgets:
+        description: JSON object of per-job budgets in seconds (docs/ci.md, "Budgets").
+        type: string
+        required: true
+      forge:
+        description: Run the forge against this OS's prebuilt CLI and node.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.99.0
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  # Smaller test binaries that still give file:line backtraces.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  RUST_BACKTRACE: 1
+  NEXTEST: cargo-nextest@0.9.152
+  EXE: ${{ startsWith(inputs.os, 'windows') && '.exe' || '' }}
+  SHARDS: ${{ inputs.shards }}
+
+jobs:
+  # Build once per OS: every test binary, linted by clippy as it compiles (clippy-driver is the
+  # workspace rustc wrapper, exactly as cargo clippy runs it), packed as a nextest archive with
+  # a timing-balanced shard plan. Test shards, the forge and the Linux acceptance reuse it.
+  build:
+    name: Build
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start the budget clock
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy
+          cache: test
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: ${{ env.NEXTEST }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - name: Build and lint every test target (clippy -D warnings)
+        run: |
+          RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
+          export RUSTC_WORKSPACE_WRAPPER
+          export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
+          cargo nextest archive --locked --workspace --all-targets --all-features --archive-file tests.tar.zst
+          cargo nextest list --locked --workspace --all-targets --all-features --message-format json > tests.json
+          ls -la tests.tar.zst
+      - name: Git shim and its probe
+        run: |
+          mkdir -p ci-bin/git-shim
+          echo 'fn main() { let d = std::env::current_exe().unwrap(); std::fs::write(d.parent().unwrap().join("invoked"), b"").unwrap(); std::process::exit(97) }' > ci-bin/shim.rs
+          echo 'fn main() { std::process::exit(std::process::Command::new("git").status().ok().and_then(|s| s.code()).unwrap_or(1)) }' > ci-bin/probe.rs
+          rustc -O -o "ci-bin/git-shim/git$EXE" ci-bin/shim.rs
+          rustc -O -o "ci-bin/probe$EXE" ci-bin/probe.rs
+      - name: Recorded test timings (refreshed by every main run)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-timings.json
+          key: test-timings-${{ runner.os }}-v1-${{ github.run_id }}
+          restore-keys: test-timings-${{ runner.os }}-v1-
+      - name: Plan shards and prove they cover every test once
+        run: |
+          [[ -f test-timings.json ]] || cp ".github/test-timings/${{ runner.os }}.json" test-timings.json
+          bun tools/ci/shards.ts plan --list tests.json --timings test-timings.json --shards "$(bun -e 'console.log(JSON.parse(process.env.SHARDS).length)')" --out shards.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ runner.os }}
+          path: |
+            tests.tar.zst
+            shards.json
+            ci-bin/git-shim
+            ci-bin/probe${{ env.EXE }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: Budget
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).build }}
+
+  test:
+    name: Test ${{ matrix.shard }}
+    needs: build
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start the budget clock
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: ./.github/actions/temp-volume
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: ${{ env.NEXTEST }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tests-${{ runner.os }}
+      # Javelin must never invoke Git. A failing git binary goes first on PATH and records any
+      # call; the probe proves a Rust Command resolves it before the tests rely on it.
+      - name: Arm the git shim
+        run: |
+          shim="$GITHUB_WORKSPACE/ci-bin/git-shim"
+          chmod +x "$shim/git$EXE" "ci-bin/probe$EXE" 2>/dev/null || true
+          if PATH="$shim:$PATH" "ci-bin/probe$EXE"; then exit 1; else test $? -eq 97; fi
+          rm "$shim/invoked"
+          echo "GIT_SHIM=$shim" >> "$GITHUB_ENV"
+      - name: Test shard ${{ matrix.shard }} with the git shim first on PATH
+        run: |
+          filter=$(bun tools/ci/shards.ts filter --plan shards.json --shard ${{ matrix.shard }})
+          PATH="$GIT_SHIM:$PATH" JAVELIN_NODE_BIN="$GITHUB_WORKSPACE/target/debug/javelin-node$EXE" \
+            cargo-nextest nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
+            --profile ci -E "$filter"
+      - name: The shard ran exactly its tests
+        run: bun tools/ci/shards.ts check --plan shards.json --shard ${{ matrix.shard }} --junit target/nextest/ci/junit.xml
+      - name: No test invoked Git
+        run: test ! -e "$GIT_SHIM/invoked"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main' && success()
+        with:
+          name: junit-${{ runner.os }}-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          retention-days: 3
+      - name: Budget
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).test }}
+
+  # Main only: fold this run's per-test times into the recorded ones (smoothed), which the next
+  # runs' shard plans restore.
+  timings:
+    name: Record test timings
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Start the budget clock
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: junit-${{ inputs.label }}-*
+          path: junit
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-timings.json
+          key: test-timings-${{ inputs.label }}-v1-${{ github.run_id }}
+          restore-keys: test-timings-${{ inputs.label }}-v1-
+      - run: |
+          [[ -f test-timings.json ]] || cp ".github/test-timings/${{ inputs.label }}.json" test-timings.json
+          bun tools/ci/shards.ts merge --timings test-timings.json --out test-timings.json junit/*/junit.xml
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: test-timings.json
+          key: test-timings-${{ inputs.label }}-v1-${{ github.run_id }}
+      - name: Budget
+        run: tools/ci/budget.sh 60
+
+  # The release build, plus what the filesystem jobs and Gate 2 run: the release CLI, Gate 2's
+  # seeder and the workspace tests, archived once per OS.
+  release:
+    name: Release build
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start the budget clock
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: ./.github/actions/rust
+        with:
+          cache: release
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: ${{ env.NEXTEST }}
+      - name: Build release binary
+        run: cargo build --locked --release --workspace --all-features
+      - name: Gate 2 seeder and the workspace tests
+        run: |
+          cargo build --locked --release -p javelin --example gate2_seed
+          cargo nextest archive --locked --release -p javelin -p javelin-cli --test workspace_layers --test cli_workspace --archive-file workspace-tests.tar.zst
+          mkdir -p release-bin
+          cp "target/release/javelin$EXE" "target/release/examples/gate2_seed$EXE" release-bin/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ runner.os }}
+          path: |
+            release-bin
+            workspace-tests.tar.zst
+          retention-days: 1
+          if-no-files-found: error
+      - name: Budget
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).release }}
+
+  # Clone-backed Layers on each filesystem. Only volume setup uses sudo or admin; the tests
+  # run as the ordinary runner user with no mount, helper or daemon.
+  workspace:
+    name: Workspace / ${{ matrix.fs }}
+    needs: release
+    if: inputs.workspace != '[]'
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.workspace) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      JAVELIN_WORKSPACE_EXPECT: ${{ matrix.expect }}
+    steps:
+      - name: Start the budget clock
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: ${{ env.NEXTEST }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-${{ runner.os }}
+      - name: Runner disk
+        if: matrix.fs == 'apfs' || matrix.fs == 'ext4' || matrix.fs == 'ntfs'
+        run: echo "JAVELIN_WORKSPACE_TEST_DIR=$RUNNER_TEMP/workspace" >> "$GITHUB_ENV"
+      - name: Linux loop image
+        if: matrix.fs == 'btrfs' || matrix.fs == 'xfs'
+        run: |
+          sudo apt-get install -y -qq xfsprogs btrfs-progs > /dev/null
+          truncate -s 6G "$RUNNER_TEMP/fs.img"
+          sudo mkfs.${{ matrix.fs }} -q "$RUNNER_TEMP/fs.img" > /dev/null
+          sudo mkdir -p /mnt/fs && sudo mount -o loop "$RUNNER_TEMP/fs.img" /mnt/fs
+          sudo chown "$(id -u):$(id -g)" /mnt/fs
+          echo "JAVELIN_WORKSPACE_TEST_DIR=/mnt/fs/workspace" >> "$GITHUB_ENV"
+      - name: ReFS Dev Drive
+        if: matrix.fs == 'refs'
+        shell: pwsh
+        run: |
+          $vhd = "$env:RUNNER_TEMP\devdrive.vhdx"
+          "create vdisk file=`"$vhd`" maximum=20480 type=expandable`nattach vdisk`ncreate partition primary`nassign letter=R" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+          diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Null
+          try { Format-Volume -DriveLetter R -DevDrive -Confirm:$false -Force | Out-Null; "devdrive=yes" }
+          catch { Format-Volume -DriveLetter R -FileSystem ReFS -Confirm:$false -Force | Out-Null; "devdrive=no ($_)" }
+          fsutil fsinfo volumeinfo R: | Select-String "File System Name|Block Refcounting|Supports Block"
+          "JAVELIN_WORKSPACE_TEST_DIR=R:\workspace" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Test on ${{ matrix.fs }}
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then mkdir -p "$JAVELIN_WORKSPACE_TEST_DIR" && df -T "$JAVELIN_WORKSPACE_TEST_DIR"; fi
+          [[ $RUNNER_OS == Windows ]] || [[ $(id -u) != 0 ]]
+          cargo-nextest nextest run --archive-file workspace-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite --profile ci --no-capture
+      - name: Measure cold base and warm Layer (20k files)
+        run: |
+          { echo "### ${{ matrix.fs }}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          JAVELIN_WORKSPACE_BENCH_FILES=20000 cargo-nextest nextest run --archive-file workspace-tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite \
+            --run-ignored only --no-capture -E 'test(workspace_bench)' 2>&1 | grep -E "built|cold|warm|record|discard|reclaim" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - name: Budget
+        run: tools/ci/budget.sh 240
+
+  gate2:
+    name: Gate 2
+    needs: release
+    uses: ./.github/workflows/gate2.yml
+    with:
+      os: ${{ inputs.os }}
+      matrix: ${{ inputs.gate2 }}
+
+  packaging:
+    name: Native packages
+    uses: ./.github/workflows/native-packaging.yml
+    with:
+      os: ${{ inputs.os }}
+      budgets: ${{ inputs.budgets }}
+
+  # The forge's read-only pages: the TypeScript codec and page data against a real
+  # `javelin-node serve` on loopback, seeded with the prebuilt Linux `javelin` CLI.
+  forge:
+    name: Forge / self-hosted node
+    needs: build
+    if: inputs.forge
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/forge
+    steps:
+      - name: Start the budget clock
+        working-directory: .
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tests-Linux
+          path: ${{ runner.temp }}/tests
+      - name: Unpack the prebuilt CLI and node
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar --zstd -xf "$RUNNER_TEMP/tests/tests.tar.zst" -C "$RUNNER_TEMP/bin" --wildcards --no-anchored 'target/debug/javelin' 'target/debug/javelin-node'
+          ls -la "$RUNNER_TEMP/bin/target/debug"
+          cp -r "$RUNNER_TEMP/tests/ci-bin" "$RUNNER_TEMP/ci-bin" && chmod +x "$RUNNER_TEMP/ci-bin/git-shim/git"
+      - name: Bun install cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build
+        run: bun run build
+      - name: Test against the self-hosted node with the git shim first on PATH
+        run: |
+          PATH="$RUNNER_TEMP/ci-bin/git-shim:$PATH" JAVELIN_BIN_DIR="$RUNNER_TEMP/bin/target/debug" bun test
+          test ! -e "$RUNNER_TEMP/ci-bin/git-shim/invoked"
+      - name: Budget
+        run: ../../tools/ci/budget.sh 60

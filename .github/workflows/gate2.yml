@@ -8,6 +8,15 @@ name: Gate 2
 # clone-capable filesystem. See tools/workspace-probe/README.md and docs/ci.md.
 on:
   workflow_call:
+    inputs:
+      matrix:
+        description: JSON include list, one entry per filesystem of the calling OS.
+        type: string
+        required: true
+      os:
+        description: Runner image.
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -15,24 +24,17 @@ permissions:
 jobs:
   gate2:
     name: ${{ matrix.fs }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, fs: ext4, expect: copy, reference: copy, budget: 240 }
-          - { os: ubuntu-24.04, fs: xfs, expect: shared, reference: shared, budget: 240 }
-          - { os: ubuntu-24.04, fs: btrfs, expect: shared, reference: shared, controls: true, budget: 300 }
-          - { os: macos-15, fs: apfs, expect: shared, reference: shared, controls: true, budget: 420 }
-          - { os: windows-2025, fs: ntfs, expect: copy, reference: copy, budget: 420 }
-          # The reference model always byte-copies on Windows; only javelin is held to sharing.
-          - { os: windows-2025, fs: refs, expect: shared, reference: copy, controls: true, budget: 600 }
+        include: ${{ fromJSON(inputs.matrix) }}
     defaults:
       run:
         shell: bash
     env:
-      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      EXE: ${{ startsWith(inputs.os, 'windows') && '.exe' || '' }}
     steps:
       - name: Start the budget clock
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
