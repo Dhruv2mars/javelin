@@ -262,9 +262,41 @@ fn reference_compose(
     Ok(entries)
 }
 
+// One test per seed, so the seeds run in parallel.
 #[test]
-fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes() {
-    for seed in 1..=6u64 {
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_1() {
+    random_publishes(1);
+}
+
+#[test]
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_2() {
+    random_publishes(2);
+}
+
+#[test]
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_3() {
+    random_publishes(3);
+}
+
+#[test]
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_4() {
+    random_publishes(4);
+}
+
+#[test]
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_5() {
+    random_publishes(5);
+}
+
+#[test]
+fn derived_snapshots_and_outcomes_match_full_manifest_composition_over_random_publishes_seed_6() {
+    random_publishes(6);
+}
+
+/// Random publishes from seed `seed`: derived snapshots and outcomes match full manifest
+/// composition.
+fn random_publishes(seed: u64) {
+    {
         let root = TempDir::new().unwrap();
         let mut repo = Repository::init(root.path()).unwrap();
         let blobs: Vec<_> = (0..4u8).map(|i| regular(&mut repo, &[i])).collect();

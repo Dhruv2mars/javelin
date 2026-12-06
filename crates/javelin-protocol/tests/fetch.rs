@@ -6,8 +6,8 @@ mod support;
 use std::{collections::BTreeMap, io::pipe, thread};
 
 use javelin::{
-    FileEntry, Manifest, ObjectId, OperationId, RepoPath, Repository, VersionHasher, VersionNumber,
-    genesis_version_id,
+    FileEntry, Manifest, ObjectId, OperationId, Reader, ReceivedObject, RepoPath, Repository,
+    VersionHasher, VersionNumber, genesis_version_id,
     tree::{MemoryStore, Store},
 };
 use javelin_protocol::{
@@ -51,8 +51,14 @@ fn run(
 fn published() -> (tempfile::TempDir, Repository, Manifest, Manifest) {
     let (dir, mut repo) = repo();
     let mut entries = BTreeMap::new();
-    for n in 0..600u32 {
-        let content = repo.put_blob(format!("file {n}\n").as_bytes()).unwrap();
+    // One transaction for the 600 blobs: a durable write per blob was most of each test.
+    let files: Vec<_> = (0..600u32).map(|n| format!("file {n}\n")).collect();
+    let blobs: Vec<_> = files
+        .iter()
+        .map(|f| ReceivedObject::Blob(f.as_bytes()))
+        .collect();
+    let contents = repo.put_objects_as(&blobs, &Reader::maintainer()).unwrap();
+    for (n, content) in (0..600u32).zip(contents) {
         let p = match n {
             0..300 => format!("big/f{n:04}.rs"),
             _ => format!("pkg{}/mod{}/f{n}.rs", n % 3, n % 5),

@@ -322,7 +322,7 @@ fn radar_predicts_publish_outcomes() {
         seed ^= seed << 17;
         seed
     };
-    let (mut checked, mut collided) = (0, 0);
+    let mut rounds = Vec::new();
     for round in 0..12 {
         let root = TempDir::new().unwrap();
         let mut repo = Repository::init(root.path()).unwrap();
@@ -364,7 +364,42 @@ fn radar_predicts_publish_outcomes() {
             live.push(head);
         }
         repo.check().unwrap();
-        for ours in &live {
+        rounds.push((round, root, repo, live));
+    }
+    // The rounds' checks share no state: run them in parallel (the draws above stay in order).
+    let counts = std::thread::scope(|s| {
+        let handles: Vec<_> = rounds
+            .into_iter()
+            .map(|(round, root, repo, live)| {
+                s.spawn(move || check_round(round, &root, &repo, &live))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let (checked, collided) = counts
+        .into_iter()
+        .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
+    println!("{checked} predictions, {collided} collisions");
+    assert!(
+        collided >= 30 && checked - collided >= 30,
+        "{checked} checked, {collided} collided"
+    );
+}
+
+/// Checks one round's radar predictions against real publishes on private copies: returns
+/// (pairs checked, pairs the radar reported colliding).
+fn check_round(
+    round: usize,
+    root: &TempDir,
+    repo: &Repository,
+    live: &[LayerHead],
+) -> (usize, usize) {
+    let (mut checked, mut collided) = (0, 0);
+    {
+        for ours in live {
             let radar = repo.radar(ours.layer()).unwrap();
             let now = in_copy(&root, |copy| publish(copy, "now", ours));
             match now {
@@ -394,11 +429,7 @@ fn radar_predicts_publish_outcomes() {
             }
         }
     }
-    println!("{checked} predictions, {collided} collisions");
-    assert!(
-        collided >= 30 && checked - collided >= 30,
-        "{checked} checked, {collided} collided"
-    );
+    (checked, collided)
 }
 
 /// Runs `f` on a private copy of the store, leaving the original untouched.

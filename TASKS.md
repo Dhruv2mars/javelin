@@ -226,19 +226,34 @@ Baseline (150 runs, 2026-10-21..11-28, `tools/ci-audit/audit.ts`): CI p50 22.5m 
 Gate 2 26.2m / 29.4m, Native packaging 29.2m / 38.6m. Numbers and budgets: `docs/ci.md`.
 
 - [x] Re-audit with the jobs API (`tools/ci-audit/audit.ts`).
-- [ ] Measure on Windows: cargo test serial vs parallel binaries vs nextest; Defender off; Dev Drive.
-- [ ] Find and fix the slow Windows tests at the root (process.rs, fetch.rs, receiver.rs, ...).
-- [ ] Fix capture_upload's Windows flake; drop `continue-on-error` so Windows gates.
-- [ ] Fix Native packaging on main (source copy lacks `crates/javelin-node-cloudflare`).
-- [ ] Fix `cargo deny` on main (RUSTSEC-2026-0459) so it can gate.
-- [ ] Gate 2 and Native packaging run inside `CI` (pre-merge), reusing prebuilt binaries.
-- [ ] Caching: rust-cache vs sccache measured; toolchain cache; bun install cache; blobless clone.
-- [ ] Build once per OS (nextest archive), shard tests by recorded timings; shard-coverage proof.
-- [ ] Fold small checks into one job that lists every failure.
+- [x] Measure on Windows: nextest on the runner disk, Dev Drive with Defender off (754 s wall),
+  NTFS VHDX on an ImDisk RAM disk (472 s, 731/731 pass). A plain ImDisk volume breaks
+  `std::fs::canonicalize` (os error 1), so the VHDX sits on it. Test jobs use RAM temp volumes.
+- [x] Root cause of the slow tests: one durable SQLite transaction per object. The receiver
+  stored each received object and its upload record in separate transactions (8192 fsyncs
+  for a 4096-blob push); `Repository::put_objects_as` stores a batch in one. process.rs push
+  161 s -> 1 s, receiver 57 s -> 4 s, fetch.rs 45 s -> 4.5 s (fixtures batched), the
+  world_changesets property test split per seed (47 s -> 13 s wall).
+- [ ] Remaining slow tests: collision_radar, daily_workflow shell/two-people, parity,
+  corruption flips, attach; split or batch their fixtures.
+- [x] Fix capture_upload's Windows flake; drop `continue-on-error` so Windows gates. The tests
+  assumed a first upload beats the CLI's 2 s budget; they now wait on completion (60 s budget)
+  and keep the real 2 s only where the budget itself is tested.
+- [x] Fix Native packaging on main (source copy lacked `crates/javelin-node-cloudflare` and
+  `.cargo/config.toml`).
+- [x] Fix `cargo deny` on main (RUSTSEC-2026-0459: rusqlite 0.41) so it gates, in Checks.
+- [x] Gate 2 and Native packaging run inside `CI` (pre-merge); Gate 2 reuses the release build.
+- [x] Caching: rust-cache vs sccache measured (warm 22/30/59 s vs 92/136/204 s); toolchain
+  cache; bun install cache; blobless clone.
+- [x] Build once per OS (nextest archive, clippy as the rustc wrapper), shard tests by recorded
+  timings (EMA, from main); every shard proves it ran exactly its assigned tests.
+- [x] One pipeline per OS (`os.yml`): a matrix `needs` waited for every OS's build.
+- [x] Fold small checks into one job that lists every failure (`tools/ci/checks.sh`).
 - [ ] Diff-based selection for per-push runs; full run before merge; hide-a-change proof.
 - [ ] TS: typecheck, oxlint, fmt, bun test where measured faster.
-- [ ] hk hooks: pre-commit (fmt + lint staged), pre-push (CI check on changed crates), < 9 s.
-- [ ] Budgets per job: tight timeout-minutes plus a duration check; documented.
+- [x] hk hooks: pre-commit (rustfmt + oxlint staged), pre-push (clippy on changed crates and
+  dependents via `tools/ci/affected.ts`): 0.7 s warm, 1.5 s after a CLI edit.
+- [x] Budgets per job: timeout-minutes plus `tools/ci/budget.sh`, checked by `budgets.ts`.
 - [ ] AGENTS.md: delete change-detector tests rule; two-week failure log.
 - [ ] Sol review of the diff; final before/after numbers from real runs.
 
@@ -249,7 +264,7 @@ reproduces on main. The flakes listed on 2026-10-28 (connection resets in `loopb
 `wire_auth.rs` and `wire_hidden.rs`, duplicate forwards in `outbox_replay.rs`, `attach.rs`'s
 fake node, `Busy` in `native_object_access.rs`) were test bugs, fixed by trail 42. Still known:
 
-- [ ] `crates/javelin-cli/tests/capture_upload.rs` fails on Windows in 2 of 3 GitHub runs
+- [x] `crates/javelin-cli/tests/capture_upload.rs` fails on Windows in 2 of 3 GitHub runs
   (2026-11-22, CI 44991865369 attempt 1 and 44995108497): the node logs `connection dropped:
   An established connection was aborted by the software in your host machine. (os error
   10053)` and the first capture stays `queued` instead of `uploaded` (lines 184, 302, 331).
