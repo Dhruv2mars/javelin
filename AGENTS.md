@@ -19,11 +19,15 @@ changing product behavior.
 The repository lives on Entire (`origin` is `entire://.../et/dhruv2mars/javelin`). The
 `github` remote is a one-way, read-only mirror for CI: never push, merge or edit there.
 Enrolled clones push with `git ship` (push to Entire, then `git mirror`). Every mirrored
-branch push (except `archive/**`) runs GitHub Actions `CI` (`.github/workflows/ci.yml`:
-Linux, macOS and Windows, the forge, the node and the workspace probes); `report.yml` posts
-it to the trail as the `github-actions` check, which the trail gate requires. Buildkite also
-runs the Linux subset (`.buildkite/pipeline.yml`, free `linux-small` queue). The owner also
-runs these locally on macOS before handing off:
+branch push (except `archive/**`) runs GitHub Actions `CI` (`.github/workflows/ci.yml`), the
+whole suite on every push: per OS (`os.yml`) the build with clippy, timing-sharded tests,
+the release build, the filesystem jobs, Gate 2 (`gate2.yml`) and the native packages
+(`native-packaging.yml`), plus the forge, the Cloudflare node and one Checks job (fmt,
+cargo deny, actionlint, TypeScript). `report.yml` posts it to the trail as the
+`github-actions` check, which the trail gate requires. Design, budgets and numbers:
+`docs/ci.md`. Buildkite also runs the Linux subset (`.buildkite/pipeline.yml`, free
+`linux-small` queue). `hk install` adds the local hooks (`hk.pkl`). The owner also runs
+these locally on macOS before handing off:
 
     cargo fmt --all -- --check
     cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -45,9 +49,14 @@ runs these locally on macOS before handing off:
   pass on the merge result, and `entire trail merge --dry-run` passes: `entire trail approve`,
   then `entire trail merge`, then `git mirror`. Never `--force`. Runs: `gh run list -R
   Dhruv2mars/javelin`; Buildkite builds: `bk api /pipelines/javelin/builds`.
-- Gate 2 runs on GitHub only after landings on main that touch its paths, or on demand
-  (`gh workflow run "Gate 2" -R Dhruv2mars/javelin --ref <branch>`). Say whether it ran in
-  every hand-off that touches platform behavior.
+- Gate 2 and the native packages run in every CI run, so every trail's final commit has run
+  them; rerun on demand with `gh workflow run CI -R Dhruv2mars/javelin --ref <branch>`.
+- No retries, `continue-on-error`, skipped tests or wider timeouts to get CI green: a test
+  that needs one has a bug. Fix it, or delete it when it is a change detector: a test that
+  fails on correct changes because it pins incidental detail (timing, ordering, wording,
+  internals) rather than behavior. Never delete tests of authorization, privacy, migrations,
+  concurrency or the no-Git guarantee. Log every test failure you fix for two weeks in
+  `TASKS.md` ("Test failure log"), classified as caught regression or change detector.
 - An explicit user pause overrides autonomy and scheduled continuations until the user resumes.
 - Reuse existing T3 threads; settle finished ones.
 

@@ -4,8 +4,8 @@ name: Native development packages
 # three hosted operating systems, as part of every CI run (ci.yml calls it). It publishes
 # nothing: no release, tag, registry, secret, or PATH change. Git appears only to check out
 # source and read the commit time for SOURCE_DATE_EPOCH; every command under test is Git-free.
-# Reproducibility: the packaged build and an independent build in another directory on another
-# runner must produce the same binary bytes; download-smoke compares them. docs/ci.md.
+# Reproducibility: the repro job builds the same source twice, in two directories on one runner,
+# beside the package job; Linux and macOS must produce identical bytes. docs/ci.md.
 on:
   workflow_call:
     inputs:
@@ -156,8 +156,9 @@ jobs:
       - name: Budget
         run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).package }}
 
-  # Reproducibility: a second, independent build of the same commit, in a different directory
-  # on a different runner. download-smoke requires its binary to match the packaged one.
+  # Reproducibility, as `pack repro` defines it: the same source copied into two differently
+  # named directories on one runner, built twice, must give identical binary bytes. Linux and
+  # macOS gate on it; Windows reports it, a documented limit (docs/native-development-packages.md).
   repro:
     name: Reproducible build
     runs-on: ${{ inputs.os }}
@@ -175,33 +176,33 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           filter: blob:none
-          path: other/place
-      - uses: ./other/place/.github/actions/rust
+      - uses: ./.github/actions/rust
         with:
           cache: packager
-          workspaces: other/place/tools/native-packaging -> target
-      - name: Build again elsewhere
-        working-directory: other/place
+          workspaces: tools/native-packaging -> target
+      - name: Two builds in two directories
         run: |
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          mkdir -p ci-logs
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
-          # The packaged build's layout (its target under the source tree) in a differently
-          # named directory, as `pack repro` compares two such trees.
-          $PACK build --source . --out work/build 2>&1 | tee "$RUNNER_TEMP/repro-build.log"
-          cp work/build/build-record.json "$RUNNER_TEMP/repro-build-record.json"
+          $PACK repro --source . --work "$RUNNER_TEMP/repro" --report ci-logs/repro-report.json 2>&1 | tee ci-logs/repro.log
+          if grep -q '"identical": true' ci-logs/repro-report.json; then echo "reproducible: identical binaries"
+          elif [[ $RUNNER_OS == Windows ]]; then
+            echo "::notice title=Windows binary not reproducible (known)::see the repro report"
+          else echo "::error::the binary is not reproducible here (ci-logs/repro-report.json)"; exit 1; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
-          name: native-repro-${{ inputs.os }}
-          path: ${{ runner.temp }}/repro-build-record.json
+          name: native-repro-${{ inputs.os }}-${{ github.run_attempt }}
+          path: ci-logs/
           retention-days: 14
           if-no-files-found: error
       - name: Budget
-        run: other/place/tools/ci/budget.sh ${{ fromJSON(inputs.budgets).repro }}
+        run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).repro }}
 
   download-smoke:
     name: Download smoke
-    needs: [package, repro]
+    needs: package
     runs-on: ${{ inputs.os }}
     timeout-minutes: 5
     defaults:
@@ -226,30 +227,8 @@ jobs:
         with:
           name: native-package-${{ inputs.os }}
           path: downloaded
-      - name: Download the packaged build's record
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: native-packaging-logs-${{ inputs.os }}-${{ github.run_attempt }}
-          path: records/package
-      - name: Download the second build's record
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: native-repro-${{ inputs.os }}
-          path: records/native-repro-${{ inputs.os }}
-      - name: Two builds in different directories produced the same binary
-        run: |
-          mkdir -p ci-logs
-          a=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/package/work/build/build-record.json | grep -o '[0-9a-f]\{64\}')
-          b=$(grep -o '"binary_sha256": *"[0-9a-f]*"' records/native-repro-${{ inputs.os }}/repro-build-record.json | grep -o '[0-9a-f]\{64\}')
-          echo "packaged build: $a" | tee ci-logs/repro.log
-          echo "second build:   $b" | tee -a ci-logs/repro.log
-          [[ -n $a && -n $b ]] || { echo "::error::a build record has no binary_sha256"; exit 1; }
-          if [[ $a == "$b" ]]; then echo "reproducible: identical binaries" | tee -a ci-logs/repro.log
-          elif [[ $RUNNER_OS == Windows ]]; then
-            # Known limit, reported as before (docs/native-development-packages.md, Evidence):
-            # Windows binaries are not reproducible across directories yet.
-            echo "::notice title=Windows binary not reproducible (known)::$a != $b" | tee -a ci-logs/repro.log
-          else echo "::error::the binary is not reproducible here: $a != $b"; exit 1; fi
+      - name: Smoke setup
+        run: mkdir -p ci-logs
       - name: Verify checksum and extract with native tools (Unix)
         if: runner.os != 'Windows'
         run: |

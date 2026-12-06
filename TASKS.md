@@ -254,8 +254,20 @@ Gate 2 26.2m / 29.4m, Native packaging 29.2m / 38.6m. Numbers and budgets: `docs
 - [x] hk hooks: pre-commit (rustfmt + oxlint staged), pre-push (clippy on changed crates and
   dependents via `tools/ci/affected.ts`): 0.7 s warm, 1.5 s after a CLI edit.
 - [x] Budgets per job: timeout-minutes plus `tools/ci/budget.sh`, checked by `budgets.ts`.
-- [ ] AGENTS.md: delete change-detector tests rule; two-week failure log.
+- [x] AGENTS.md: delete change-detector tests rule; two-week failure log (below).
 - [ ] Sol review of the diff; final before/after numbers from real runs.
+
+## Test failure log (2026-12-06 to 2026-12-20)
+
+Every test failure fixed in these two weeks, classified (AGENTS.md): a caught regression
+(the test found a real bug) or a change detector (the test pinned incidental detail).
+
+| Date | Test | Class | Fix |
+|---|---|---|---|
+| 2026-12-06 | capture_upload.rs (Windows) | change detector | assumed a first upload beats the CLI's 2 s budget on any machine; now waits on completion, the budget is tested on its own |
+| 2026-12-06 | packaging.rs `package_rejects_sources_that_differ_from_what_was_built` | change detector | its source copy omitted `.cargo/config.toml`, a build input since the node-core split |
+| 2026-12-06 | Gate 2 `process/no-javelin-process-between-commands` (Windows reference) | change detector | counted any bun.exe; the reference model now runs under its own image name |
+| 2026-12-06 | packaging smoke (main) | caught regression | the packager did not copy `crates/javelin-node-cloudflare`, a new workspace member |
 
 ## Merge rule for flaky tests (2026-10-28)
 
