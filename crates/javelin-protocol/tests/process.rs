@@ -11,7 +11,9 @@ use std::{
     thread,
 };
 
-use javelin::{FileEntry, Manifest, ObjectId, RepoPath, Repository, VersionNumber};
+use javelin::{
+    FileEntry, Manifest, ObjectId, Reader, ReceivedObject, RepoPath, Repository, VersionNumber,
+};
 use javelin_protocol::{Kind, Message, codec, limits::*};
 use support::*;
 
@@ -263,13 +265,16 @@ fn successful_push_splits_want_and_object_counts() {
     let (dst_dir, mut dest) = repo();
     let mut entries = Vec::new();
     let mut missing = BTreeSet::new();
-    // MAX_WANT distinct blobs in one directory, one already at the receiver.
-    for i in 0..MAX_WANT {
-        let bytes = (i as u64).to_be_bytes();
-        let content = source.put_blob(&bytes).unwrap();
-        if i == 0 {
-            dest.put_blob(&bytes).unwrap();
-        } else {
+    // MAX_WANT distinct blobs in one directory, one already at the receiver. Stored in one
+    // transaction: a durable write per blob made the setup most of this test's time.
+    let contents: Vec<_> = (0..MAX_WANT).map(|i| (i as u64).to_be_bytes()).collect();
+    let blobs: Vec<_> = contents.iter().map(|b| ReceivedObject::Blob(b)).collect();
+    let ids = source
+        .put_objects_as(&blobs, &Reader::maintainer())
+        .unwrap();
+    dest.put_blob(&contents[0]).unwrap();
+    for (i, content) in ids.into_iter().enumerate() {
+        if i != 0 {
             missing.insert(content);
         }
         entries.push((

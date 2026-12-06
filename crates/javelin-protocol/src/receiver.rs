@@ -18,7 +18,8 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
 use javelin::{
-    LayerId, ObjectId, OperationId, PublishAttribution, Reader, Repository, VersionNumber,
+    LayerId, ObjectId, OperationId, PublishAttribution, Reader, ReceivedObject, Repository,
+    VersionNumber,
 };
 
 use crate::{
@@ -270,20 +271,26 @@ fn handle(
             if objects.iter().any(|(kind, _, _)| *kind == Kind::Checkpoint) {
                 return Err(checkpoint_unserved());
             }
+            // Objects are stored in order until one is refused; the ones before it stay
+            // stored. One durable transaction per batch, not two per object.
+            let mut batch = Vec::with_capacity(objects.len());
+            let mut refused = None;
             for (kind, claimed, bytes) in &objects {
                 let actual = kind.id(bytes);
                 if actual != *claimed {
-                    return Err(mismatch(*claimed, actual));
+                    refused = Some(mismatch(*claimed, actual));
+                    break;
                 }
-                let id = match kind {
-                    Kind::Blob => repo.put_blob(bytes)?,
+                batch.push(match kind {
+                    Kind::Blob => ReceivedObject::Blob(bytes),
                     // A reference the uploader may not read is refused as absent.
-                    Kind::Tree => repo.put_tree_as(bytes, Some(reader))?,
+                    Kind::Tree => ReceivedObject::Tree(bytes),
                     Kind::Checkpoint => return Err(checkpoint_unserved()),
-                };
-                if let Some(principal) = reader.principal() {
-                    repo.record_upload(id, principal)?;
-                }
+                });
+            }
+            repo.put_objects_as(&batch, reader)?;
+            if let Some(refused) = refused {
+                return Err(refused);
             }
             Ok(Message::Stored {
                 count: objects.len() as u32,

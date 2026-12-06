@@ -50,8 +50,8 @@ pub use publish::{
 };
 pub use radar::{LayerCollision, PathPair, Radar, WorldCollisions};
 pub use repository::{
-    AdvanceOutcome, CheckpointSink, DatabaseUse, IntegrityReport, Repository, WorldVersion,
-    database_use, take_pages_written,
+    AdvanceOutcome, CheckpointSink, DatabaseUse, IntegrityReport, ReceivedObject, Repository,
+    WorldVersion, database_use, take_pages_written,
 };
 pub use seal::{Opening, SALT_BYTES, SealedKind};
 #[cfg(feature = "fs")]

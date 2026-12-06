@@ -712,40 +712,51 @@ impl Repository {
     /// as a reference to an object that was never stored, so an upload cannot confirm that
     /// a guessed hidden ID exists.
     pub fn put_tree_as(&mut self, bytes: &[u8], uploader: Option<&Reader>) -> Result<ObjectId> {
-        let chunk = tree::Chunk::decode(bytes)?;
-        // A hidden entry names no object: its content is not part of the tree.
-        let refs: Vec<_> = chunk
-            .children()
-            .map(|id| (id, ObjectKind::Tree))
-            .chain(chunk.entries().filter_map(|(_, node)| match node {
-                Node::File(entry) => entry.content().map(|id| (id, ObjectKind::Blob)),
-                Node::Dir(id) => Some((id, ObjectKind::Tree)),
-            }))
-            .collect();
-        let readable = refs
-            .iter()
-            .map(|(id, _)| uploader.map_or(Ok(true), |uploader| self.readable(*id, uploader)))
-            .collect::<Result<Vec<_>>>()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for ((id, expected), readable) in refs.into_iter().zip(readable) {
-            if !readable {
-                return Err(Error::MissingObject(id));
-            }
-            let kind: Option<i64> = tx
-                .prepare_cached("SELECT kind FROM objects WHERE id=?1")?
-                .query_row([id.to_string()], |r| r.get(0))
-                .optional()?;
-            match kind.map(ObjectKind::decode).transpose()? {
-                None => return Err(Error::MissingObject(id)),
-                Some(kind) if kind != expected => return Err(Error::WrongObjectKind(id)),
-                _ => {}
-            }
-        }
-        let id = insert_object(&tx, ObjectKind::Tree, bytes)?;
+        let id = insert_tree(&tx, bytes, uploader)?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Stores a received batch of blobs and tree chunks in order, with the outcome of
+    /// `put_blob` and `put_tree_as` called one by one, in one durable transaction: a tree
+    /// chunk may name objects earlier in the batch, and when one is refused the objects before
+    /// it stay stored and its error is returned. An uploader with a principal is recorded as
+    /// uploading each stored object, so it may read them back.
+    pub fn put_objects_as(
+        &mut self,
+        objects: &[ReceivedObject<'_>],
+        uploader: &Reader,
+    ) -> Result<Vec<ObjectId>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut ids = Vec::with_capacity(objects.len());
+        for object in objects {
+            let stored = match object {
+                ReceivedObject::Blob(bytes) => insert_object(&tx, ObjectKind::Blob, bytes),
+                ReceivedObject::Tree(bytes) => insert_tree(&tx, bytes, Some(uploader)),
+            };
+            let id = match stored {
+                Ok(id) => id,
+                Err(refused) => {
+                    // insert_tree checks before it writes, so the prefix is all the tx holds.
+                    tx.commit()?;
+                    return Err(refused);
+                }
+            };
+            if let Some(principal) = uploader.principal() {
+                tx.prepare_cached(
+                    "INSERT INTO uploads(id,principal) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+                )?
+                .execute(params![id.to_string(), principal])?;
+            }
+            ids.push(id);
+        }
+        tx.commit()?;
+        Ok(ids)
     }
 
     /// Checks physical SQLite integrity plus every stored object's native graph,
@@ -815,6 +826,41 @@ impl Repository {
         tx.commit()?;
         Ok(report)
     }
+}
+
+/// One object of a received batch (`Repository::put_objects_as`).
+#[derive(Clone, Copy, Debug)]
+pub enum ReceivedObject<'a> {
+    Blob(&'a [u8]),
+    Tree(&'a [u8]),
+}
+
+/// Stores one tree chunk inside `conn`'s open transaction (`Repository::put_tree_as`).
+fn insert_tree(conn: &Connection, bytes: &[u8], uploader: Option<&Reader>) -> Result<ObjectId> {
+    let chunk = tree::Chunk::decode(bytes)?;
+    // A hidden entry names no object: its content is not part of the tree.
+    let refs = chunk
+        .children()
+        .map(|id| (id, ObjectKind::Tree))
+        .chain(chunk.entries().filter_map(|(_, node)| match node {
+            Node::File(entry) => entry.content().map(|id| (id, ObjectKind::Blob)),
+            Node::Dir(id) => Some((id, ObjectKind::Tree)),
+        }));
+    for (id, expected) in refs {
+        if !uploader.map_or(Ok(true), |uploader| readable_in(conn, id, uploader))? {
+            return Err(Error::MissingObject(id));
+        }
+        let kind: Option<i64> = conn
+            .prepare_cached("SELECT kind FROM objects WHERE id=?1")?
+            .query_row([id.to_string()], |r| r.get(0))
+            .optional()?;
+        match kind.map(ObjectKind::decode).transpose()? {
+            None => return Err(Error::MissingObject(id)),
+            Some(kind) if kind != expected => return Err(Error::WrongObjectKind(id)),
+            _ => {}
+        }
+    }
+    insert_object(conn, ObjectKind::Tree, bytes)
 }
 
 pub(crate) fn readable_in(conn: &Connection, id: ObjectId, reader: &Reader) -> Result<bool> {
