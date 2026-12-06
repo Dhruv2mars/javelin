@@ -970,6 +970,7 @@ fn copy_build_sources(dest: &Path) {
         .chain(walk(&root_dir.join("crates/javelin-identity")))
         .chain(walk(&root_dir.join("crates/javelin-merge")))
         .chain(walk(&root_dir.join("crates/javelin-node")))
+        .chain(walk(&root_dir.join("crates/javelin-node-cloudflare")))
         .chain(walk(&root_dir.join("crates/javelin-node-worker")))
         .chain(walk(&root_dir.join("crates/javelin-protocol")))
         .chain(walk(&root_dir.join("crates/javelin-stack")))
