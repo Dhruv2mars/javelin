@@ -1078,20 +1078,30 @@ fn request_scenario(storage: &dyn Storage, log: &mut FileWorldLog, page: u64) {
     );
 }
 
+// One test per storage, so the two run in parallel.
 #[test]
-fn a_publish_request_past_the_budget_leaves_nothing() {
+fn a_publish_request_past_the_budget_leaves_nothing_on_native_storage() {
     let dir = tempfile::tempdir().unwrap();
     let native = Directory::new(dir.path());
     request_scenario(&native, &mut open(&native, &clock(now())), 4096);
+}
+
+#[test]
+fn a_publish_request_past_the_budget_leaves_nothing_on_object_storage() {
     let object = PageStorage::new(Rc::new(MemPages::default()));
     request_scenario(&object, &mut open(&object, &clock(now())), 64 << 10);
 }
 
+// One test per storage, so the two run in parallel.
 #[test]
-fn an_admitted_write_ends_within_the_budget_and_a_publish_replays_past_it() {
+fn an_admitted_write_ends_within_the_budget_and_a_publish_replays_past_it_on_native_storage() {
     let dir = tempfile::tempdir().unwrap();
     let native = Directory::new(dir.path());
     bounds_scenario(&native, &mut open(&native, &clock(now())));
+}
+
+#[test]
+fn an_admitted_write_ends_within_the_budget_and_a_publish_replays_past_it_on_object_storage() {
     let object = PageStorage::new(Rc::new(MemPages::default()));
     bounds_scenario(&object, &mut open(&object, &clock(now())));
 }
@@ -1200,11 +1210,16 @@ fn conflict_scenario(storage: &dyn Storage, log: &mut FileWorldLog, page: u64) {
     }
 }
 
+// One test per storage, so the two run in parallel.
 #[test]
-fn outcomes_without_a_version_are_bounded_before_they_are_recorded() {
+fn outcomes_without_a_version_are_bounded_before_they_are_recorded_on_native_storage() {
     let dir = tempfile::tempdir().unwrap();
     let native = Directory::new(dir.path());
     conflict_scenario(&native, &mut open(&native, &clock(now())), 4096);
+}
+
+#[test]
+fn outcomes_without_a_version_are_bounded_before_they_are_recorded_on_object_storage() {
     let object = PageStorage::new(Rc::new(MemPages::default()));
     conflict_scenario(&object, &mut open(&object, &clock(now())), 64 << 10);
 }
