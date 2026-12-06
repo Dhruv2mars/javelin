@@ -71,9 +71,17 @@ struct Owner {
     desktop: String,
 }
 
+/// The CLI's own upload budget is 2 s (D16): a capture waits that long for the node, then
+/// queues. These tests prove what an upload does, not how fast this machine is, so they wait
+/// for completion; a loaded Windows runner took over 2 s for a first upload (TASKS.md). The
+/// budget itself is tested against a node that never answers, with the real 2 s.
+const COMPLETION_BUDGET_MS: &str = "60000";
+const PRODUCT_BUDGET_MS: &str = "2000";
+
 impl Owner {
     fn start(roles: &[(&str, Role)]) -> Self {
         let deployment = Deployment::start_with(roles, 0, |_| Vec::new());
+        deployment.set_env("JAVELIN_UPLOAD_BUDGET_MS", COMPLETION_BUDGET_MS);
         let desktop = deployment.token(&deployment.principal, DEVICE);
         Self {
             deployment,
@@ -413,9 +421,15 @@ fn a_node_outage_queues_captures_and_they_replay() {
         &format!("http://{}", silent.local_addr().unwrap()),
     );
     fs::write(work.join("a.txt"), "5\n").unwrap();
+    owner
+        .deployment
+        .set_env("JAVELIN_UPLOAD_BUDGET_MS", PRODUCT_BUDGET_MS);
     let started = Instant::now();
     assert_eq!(checkpoint(laptop, &laptop_dir, "work")["status"], "queued");
     let waited = started.elapsed();
+    owner
+        .deployment
+        .set_env("JAVELIN_UPLOAD_BUDGET_MS", COMPLETION_BUDGET_MS);
     assert!(
         waited < Duration::from_secs(10),
         "the capture waited {waited:?}"

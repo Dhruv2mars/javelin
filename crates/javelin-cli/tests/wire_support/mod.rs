@@ -58,6 +58,8 @@ pub struct Deployment {
     pub node_url: String,
     /// What `seed` returned: Layers it wrote on the node, each with its head.
     pub heads: Vec<(String, ObjectId)>,
+    /// Extra environment for every CLI run, such as an upload budget (`Deployment::set_env`).
+    env: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 impl Deployment {
@@ -157,6 +159,7 @@ impl Deployment {
             control_url,
             node_url,
             heads,
+            env: Default::default(),
         }
     }
 
@@ -180,9 +183,17 @@ impl Deployment {
         self.node_repo().head().unwrap().number.get()
     }
 
+    /// Sets `key` for every later CLI run of this deployment.
+    pub fn set_env(&self, key: &str, value: &str) {
+        let mut env = self.env.borrow_mut();
+        env.retain(|(k, _)| k != key);
+        env.push((key.into(), value.into()));
+    }
+
     /// Runs the CLI with this device's home and the control plane at `control_url`.
     pub fn javelin(&self, control_url: &str, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_javelin"))
+            .envs(self.env.borrow().iter().cloned())
             .current_dir(self.temp.path())
             .env("JAVELIN_HOME", self.home())
             .env("JAVELIN_CONTROL_URL", control_url)
@@ -215,6 +226,7 @@ impl Deployment {
         ));
         fs::create_dir_all(&home).unwrap();
         Command::new(env!("CARGO_BIN_EXE_javelin"))
+            .envs(self.env.borrow().iter().cloned())
             .current_dir(self.temp.path())
             .env("JAVELIN_HOME", home)
             .env("JAVELIN_CONTROL_URL", closed_url())
