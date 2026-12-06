@@ -401,7 +401,7 @@ fn check_round(
     {
         for ours in live {
             let radar = repo.radar(ours.layer()).unwrap();
-            let now = in_copy(&root, |copy| publish(copy, "now", ours));
+            let now = in_copy(root, |copy| publish(copy, "now", ours));
             match now {
                 PublishOutcome::Conflict { paths } => assert_eq!(paths, radar.world.paths),
                 _ => assert!(radar.world.paths.is_empty(), "round {round}"),
@@ -412,7 +412,7 @@ fn check_round(
             }
             let reported: BTreeSet<_> = names(&radar).into_iter().collect();
             for theirs in live.iter().filter(|t| t.layer() != ours.layer()) {
-                let outcome = in_copy(&root, |copy| match publish(copy, "theirs", theirs) {
+                let outcome = in_copy(root, |copy| match publish(copy, "theirs", theirs) {
                     PublishOutcome::Published { .. } => Some(publish(copy, "ours", ours)),
                     _ => None,
                 });
