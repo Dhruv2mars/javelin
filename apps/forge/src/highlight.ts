@@ -53,7 +53,9 @@ const LANGUAGES: Record<string, Language> = {
     line: ["//"],
     block: ["/*", "*/"],
     strings: ['"', "'"],
-    keywords: words(`${C_LIKE} int char void struct typedef static const unsigned long short float double include define`),
+    keywords: words(
+      `${C_LIKE} int char void struct typedef static const unsigned long short float double include define`,
+    ),
   },
   shell: {
     name: "Shell",

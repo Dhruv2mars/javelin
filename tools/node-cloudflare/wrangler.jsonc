@@ -5,7 +5,7 @@
   // Builds the Rust node core to wasm and its wasm-bindgen glue into build/.
   "build": { "command": "bun run build" },
   "durable_objects": {
-    "bindings": [{ "name": "REPOSITORY_NODE", "class_name": "RepositoryNode" }]
+    "bindings": [{ "name": "REPOSITORY_NODE", "class_name": "RepositoryNode" }],
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RepositoryNode"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["RepositoryNode"] }],
 }

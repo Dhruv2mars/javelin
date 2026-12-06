@@ -7,7 +7,11 @@ const SOURCE = "https://entire.com/et/dhruv2mars/javelin";
 
 /** A forge name (`owner/repo`) for a target opened without one: the node's host and the ID. */
 export function defaultName(t: Target): string {
-  const clean = (s: string) => s.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 100) || "node";
+  const clean = (s: string) =>
+    s
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 100) || "node";
   return `${clean(new URL(t.node).host)}/${clean(t.repository)}`;
 }
 
@@ -32,7 +36,10 @@ export function openTarget(
   const key = name.trim() || defaultName(t);
   // `.` and `..` would be collapsed out of the page's path.
   if (!/^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/.test(key) || key.split("/").some((p) => /^\.\.?$/.test(p))) {
-    return { ok: false, error: "Name the repository as owner/repo, using letters, digits, dots, dashes or underscores." };
+    return {
+      ok: false,
+      error: "Name the repository as owner/repo, using letters, digits, dots, dashes or underscores.",
+    };
   }
   const q = new URLSearchParams({ node: t.node, repository: t.repository });
   return { ok: true, url: `/${key}?${q}` };
@@ -65,10 +72,7 @@ const X = (n: number) => 64 + (n - 7) * 116;
 
 function worldLine() {
   const versions = [7, 8, 9, 10, 11, 12]
-    .map(
-      (n) =>
-        `<g class="wl-version"><circle cx="${X(n)}" cy="132" r="6"/><text x="${X(n)}" y="104">${n}</text></g>`,
-    )
+    .map((n) => `<g class="wl-version"><circle cx="${X(n)}" cy="132" r="6"/><text x="${X(n)}" y="104">${n}</text></g>`)
     .join("");
   const checkpoints = [0.3, 0.52, 0.74]
     .map((t) => `<circle class="wl-checkpoint" cx="${X(11) + 40 + t * (X(13) - X(11) - 80)}" cy="214" r="4.5"/>`)

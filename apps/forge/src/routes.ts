@@ -44,7 +44,8 @@ export const href = {
   repo: (o: string, r: string) => `/${o}/${r}`,
   tree: (o: string, r: string, v: number, path = "") => `/${o}/${r}/tree/${v}${path ? `/${encodePath(path)}` : ""}`,
   file: (o: string, r: string, v: number, path: string) => `/${o}/${r}/file/${v}/${encodePath(path)}`,
-  history: (o: string, r: string, from: number | null = null) => `/${o}/${r}/history${from === null ? "" : `?from=${from}`}`,
+  history: (o: string, r: string, from: number | null = null) =>
+    `/${o}/${r}/history${from === null ? "" : `?from=${from}`}`,
   version: (o: string, r: string, v: number) => `/${o}/${r}/version/${v}`,
 };
 
@@ -58,7 +59,8 @@ export function readConfig(value: unknown): Config {
   if (!repos || typeof repos !== "object") return out;
   for (const [key, target] of Object.entries(repos as Record<string, unknown>)) {
     const t = target as Partial<Target>;
-    if (/^[^/]+\/[^/]+$/.test(key) && validTarget(t)) out.repositories[key] = { node: t.node!, repository: t.repository! };
+    if (/^[^/]+\/[^/]+$/.test(key) && validTarget(t))
+      out.repositories[key] = { node: t.node!, repository: t.repository! };
   }
   return out;
 }
@@ -80,12 +82,7 @@ const selected = new Map<string, Target>();
  * earlier. A choice is remembered in memory and, when the browser allows it, in `remembered`;
  * storage that throws (disabled, full, sandboxed) never stops the page.
  */
-export function findTarget(
-  key: string,
-  search: string,
-  config: Config,
-  remembered: Storage | null,
-): Target | null {
+export function findTarget(key: string, search: string, config: Config, remembered: Storage | null): Target | null {
   const q = new URLSearchParams(search);
   const fromQuery = { node: q.get("node") ?? undefined, repository: q.get("repository") ?? undefined };
   if (validTarget(fromQuery)) {

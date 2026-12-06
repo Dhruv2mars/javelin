@@ -1,0 +1,20 @@
+name: Failing git shim
+description: >
+  Javelin must never invoke Git. Builds a git binary that records any call and fails, puts its
+  directory in GIT_SHIM, and proves a Rust Command resolves it first on PATH. Needs rustc.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      run: |
+        shim="$RUNNER_TEMP/git-shim" probe="$RUNNER_TEMP/git-probe"
+        mkdir -p "$shim" "$probe"
+        echo 'fn main() { let d = std::env::current_exe().unwrap(); std::fs::write(d.parent().unwrap().join("invoked"), b"").unwrap(); std::process::exit(97) }' > "$probe/shim.rs"
+        echo 'fn main() { std::process::exit(std::process::Command::new("git").status().ok().and_then(|s| s.code()).unwrap_or(1)) }' > "$probe/probe.rs"
+        rustc -o "$shim/git$EXE" "$probe/shim.rs"
+        rustc -o "$probe/probe$EXE" "$probe/probe.rs"
+        PATH="$shim:$PATH" "$probe/probe$EXE" && exit 1 || test $? -eq 97
+        rm "$shim/invoked"
+        echo "GIT_SHIM=$shim" >> "$GITHUB_ENV"

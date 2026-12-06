@@ -88,11 +88,21 @@ fn wait_listening(port: u16, what: &str) {
 /// The `javelin-node` binary beside `javelin`, built once per test run. Cargo builds only this
 /// package's binaries for its tests, so a node left over from an older build would serve an
 /// older storage format; the build is a no-op when it is current. It runs outside the `git`
-/// stand-in: building is development, not a product workflow.
+/// stand-in: building is development, not a product workflow. CI runs prebuilt test binaries
+/// without a toolchain and names the node built with them in `JAVELIN_NODE_BIN`.
 pub fn node_binary() -> PathBuf {
     static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BUILT
         .get_or_init(|| {
+            if let Some(prebuilt) = std::env::var_os("JAVELIN_NODE_BIN") {
+                let prebuilt = PathBuf::from(prebuilt);
+                assert!(
+                    prebuilt.is_file(),
+                    "JAVELIN_NODE_BIN names no file: {}",
+                    prebuilt.display()
+                );
+                return prebuilt;
+            }
             let path = Path::new(JAVELIN)
                 .with_file_name(format!("javelin-node{}", std::env::consts::EXE_SUFFIX));
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());

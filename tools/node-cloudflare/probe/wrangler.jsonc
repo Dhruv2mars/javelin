@@ -5,7 +5,7 @@
   "main": "worker.ts",
   "compatibility_date": "2026-10-01",
   "durable_objects": {
-    "bindings": [{ "name": "PROBE", "class_name": "Probe" }]
+    "bindings": [{ "name": "PROBE", "class_name": "Probe" }],
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
 }

@@ -31,7 +31,12 @@ test("a large added file diffs without a search, and a large rewrite is too larg
   expect(performance.now() - started).toBeLessThan(5_000);
   // Just under the edit bound still diffs.
   const n = MAX_EDITS / 2 - 1;
-  expect(diffLines(lines(n, (i) => `a${i}`), lines(n, (i) => `b${i}`))).not.toBeNull();
+  expect(
+    diffLines(
+      lines(n, (i) => `a${i}`),
+      lines(n, (i) => `b${i}`),
+    ),
+  ).not.toBeNull();
 });
 
 test("adding or removing the final newline is a change", () => {

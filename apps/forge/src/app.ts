@@ -71,10 +71,7 @@ function masthead(
     ["code", "Code", href.tree(r.owner, r.repo, number)],
     ["history", "History", href.history(r.owner, r.repo)],
   ]
-    .map(
-      ([key, label, link]) =>
-        `<a href="${link}"${key === tab ? ' aria-current="page"' : ""}>${label}</a>`,
-    )
+    .map(([key, label, link]) => `<a href="${link}"${key === tab ? ' aria-current="page"' : ""}>${label}</a>`)
     .join("");
   const state = number === head ? "head" : `head is ${head}`;
   return `
@@ -116,11 +113,13 @@ function directoryPage(r: { owner: string; repo: string }, d: DirectoryPage) {
     .map((e) => {
       const path = d.path ? `${d.path}/${e.name}` : e.name;
       const link = e.type === "dir" ? href.tree(r.owner, r.repo, v, path) : href.file(r.owner, r.repo, v, path);
-      const kind = e.type === "dir" ? "dir" : e.entry.kind === "symlink" ? "link" : e.entry.executable ? "exec" : "file";
+      const kind =
+        e.type === "dir" ? "dir" : e.entry.kind === "symlink" ? "link" : e.entry.executable ? "exec" : "file";
       return `<li class="entry entry-${kind}"><a href="${link}"><span class="glyph" aria-hidden="true"></span>${esc(e.name)}${e.type === "dir" ? "/" : ""}</a></li>`;
     })
     .join("");
-  const empty = d.entries.length === 0 ? `<p class="empty">World ${v} has no files yet. Publish a Layer to add some.</p>` : "";
+  const empty =
+    d.entries.length === 0 ? `<p class="empty">World ${v} has no files yet. Publish a Layer to add some.</p>` : "";
   const readme = d.readme
     ? `<article class="readme"><h2 class="readme-name">${esc(d.readme.name)}</h2><div class="prose">${renderMarkdown(
         d.readme.text,
@@ -149,11 +148,15 @@ function directoryPage(r: { owner: string; repo: string }, d: DirectoryPage) {
 function fileBody(f: FilePage) {
   const c: Contents = f.contents;
   if (c.kind === "binary") return `<p class="notice">Binary file, ${bytes(c.size)}. It isn't shown here.</p>`;
-  if (c.kind === "large") return `<p class="notice">This file is ${bytes(c.size)}, larger than the 1 MB the forge shows.</p>`;
+  if (c.kind === "large")
+    return `<p class="notice">This file is ${bytes(c.size)}, larger than the 1 MB the forge shows.</p>`;
   if (c.kind === "symlink") return `<p class="notice">Symbolic link to <code>${esc(c.target)}</code>.</p>`;
   if (c.text === "") return `<p class="notice">Empty file.</p>`;
   const rows = highlightLines(c.text, f.path)
-    .map((html, i) => `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}">${i + 1}</a></td><td class="code">${html || " "}</td></tr>`)
+    .map(
+      (html, i) =>
+        `<tr id="L${i + 1}"><td class="ln"><a href="#L${i + 1}">${i + 1}</a></td><td class="code">${html || " "}</td></tr>`,
+    )
     .join("");
   return `<div class="source"><table><tbody>${rows}</tbody></table></div>`;
 }
@@ -198,7 +201,10 @@ function historyPage(r: { owner: string; repo: string }, h: HistoryPage) {
     )
     .join("");
   const top = h.rows[0]?.number ?? h.head;
-  const older = h.next === null ? "" : `<a class="older" href="${href.history(r.owner, r.repo, h.next)}">Show World ${h.next} and older</a>`;
+  const older =
+    h.next === null
+      ? ""
+      : `<a class="older" href="${href.history(r.owner, r.repo, h.next)}">Show World ${h.next} and older</a>`;
   return `
     ${masthead(r, top, h.head, "history", `${plural(h.head + 1, "version")}, newest first`)}
     <ol class="world-line" aria-label="World versions">${rows}</ol>
@@ -209,7 +215,9 @@ const statusLabel = { added: "Added", deleted: "Deleted", modified: "Modified", 
 
 function hunkRows(h: Hunk, whole: boolean) {
   // An added or deleted file is one hunk with nothing to locate.
-  const head = whole ? "" : `<tr class="hunk-head"><td colspan="3">From old line ${h.oldStart}, new line ${h.newStart}</td></tr>`;
+  const head = whole
+    ? ""
+    : `<tr class="hunk-head"><td colspan="3">From old line ${h.oldStart}, new line ${h.newStart}</td></tr>`;
   return (
     head +
     h.lines
@@ -295,7 +303,10 @@ async function render() {
     return;
   }
   if (route.page === "missing") {
-    return show(`<section class="failure"><h1>No page here</h1><p>Forge pages look like <code>/OWNER/REPO</code>.</p></section>`, "Not found");
+    return show(
+      `<section class="failure"><h1>No page here</h1><p>Forge pages look like <code>/OWNER/REPO</code>.</p></section>`,
+      "Not found",
+    );
   }
   const key = `${route.owner}/${route.repo}`;
   const target = findTarget(key, location.search, config, storage());

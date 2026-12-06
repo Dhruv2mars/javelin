@@ -112,13 +112,21 @@ export async function seedDemo(javelin: string, dir: string): Promise<void> {
 
   // World 2: an agent adds lists, without a trace.
   w = await layer("lists");
-  await put(w, "src/lib.rs", DEMO.lib.replace(
-    `        } else if !line.is_empty() {`,
-    `        } else if let Some(item) = line.strip_prefix("- ") {
+  await put(
+    w,
+    "src/lib.rs",
+    DEMO.lib.replace(
+      `        } else if !line.is_empty() {`,
+      `        } else if let Some(item) = line.strip_prefix("- ") {
             out.push_str(&format!("<li>{item}</li>\\n"));
         } else if !line.is_empty() {`,
-  ));
-  await put(w, "tests/render.rs", `#[test]\nfn renders_a_title() {\n    assert_eq!(lantern::render("# Hi"), "<h1>Hi</h1>\\n");\n}\n`);
+    ),
+  );
+  await put(
+    w,
+    "tests/render.rs",
+    `#[test]\nfn renders_a_title() {\n    assert_eq!(lantern::render("# Hi"), "<h1>Hi</h1>\\n");\n}\n`,
+  );
   await j("workspace", "publish", "lists", "--operation", "seed-lists", "--actor", "agent", "--allow-missing-trace");
 
   // World 3: an agent rewrites the docs, with a trace kept outside the Layer.
@@ -126,7 +134,11 @@ export async function seedDemo(javelin: string, dir: string): Promise<void> {
   const trace = join(dir, "..", "docs-guide.trace.json");
   await writeFile(trace, JSON.stringify({ agent: "claude-code", steps: 3 }));
   await put(w, "README.md", DEMO.readme.replace("[the usage guide](docs/usage.md)", "[the guide](docs/guide.md)"));
-  await put(w, "docs/guide.md", "# Guide\n\nLantern reads `notes/` and writes `site/`.\n\n## Watch mode\n\nRun `lantern watch` to rebuild on save.\n");
+  await put(
+    w,
+    "docs/guide.md",
+    "# Guide\n\nLantern reads `notes/` and writes `site/`.\n\n## Watch mode\n\nRun `lantern watch` to rebuild on save.\n",
+  );
   await Bun.file(join(w, "docs/usage.md")).delete();
   await j("workspace", "publish", "docs-guide", "--operation", "seed-docs", "--actor", "agent", "--trace", trace);
 
@@ -161,7 +173,12 @@ async function publishPublicly(dir: string, repository: string): Promise<void> {
 }
 
 /** Serves `dir` as public `repository` with `javelin-node serve` on a free loopback port. */
-export async function startNode(node: string, dir: string, repository = DEMO_REPOSITORY, port?: number): Promise<RunningNode> {
+export async function startNode(
+  node: string,
+  dir: string,
+  repository = DEMO_REPOSITORY,
+  port?: number,
+): Promise<RunningNode> {
   await publishPublicly(dir, repository);
   const at = port ?? (await freePort());
   const proc = Bun.spawn([node, "serve", dir, repository, `127.0.0.1:${at}`], { stdout: "ignore", stderr: "pipe" });

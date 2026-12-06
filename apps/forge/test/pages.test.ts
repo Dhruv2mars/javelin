@@ -136,7 +136,9 @@ test("version view diffs each changed path against the parent", async () => {
   expect(lib.hunks![0].lines.filter((l) => l.kind === "ctx").length).toBe(6);
 
   const four = await loadVersion(client, 4);
-  expect(four.changes).toMatchObject([{ path: "assets/icon.png", status: "added", hunks: null, note: "Binary file changed" }]);
+  expect(four.changes).toMatchObject([
+    { path: "assets/icon.png", status: "added", hunks: null, note: "Binary file changed" },
+  ]);
   const zero = await loadVersion(client, 0);
   expect(zero.parent).toBeNull();
   expect(zero.changes).toEqual([]);

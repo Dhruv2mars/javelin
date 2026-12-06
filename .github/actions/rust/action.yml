@@ -1,0 +1,44 @@
+name: Rust toolchain and caches
+description: >
+  Installs the pinned toolchain (RUSTUP_TOOLCHAIN) from a cache, then restores compiled
+  dependencies with Swatinem/rust-cache. Measured on 2026-12-06 (docs/ci.md): rust-cache warm
+  builds took 22 s Linux, 30 s macOS, 59 s Windows; sccache took 92, 136 and 204 s.
+inputs:
+  components:
+    description: Space-separated rustup components.
+    default: ''
+  targets:
+    description: Space-separated rustup targets.
+    default: ''
+  cache:
+    description: rust-cache shared key; empty restores no compiled dependencies.
+    default: ''
+  workspaces:
+    description: rust-cache workspaces.
+    default: '. -> target'
+runs:
+  using: composite
+  steps:
+    - name: Toolchain cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/${{ env.RUSTUP_TOOLCHAIN }}-*
+          ~/.rustup/update-hashes/${{ env.RUSTUP_TOOLCHAIN }}-*
+        key: rustup-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.components }}-${{ inputs.targets }}-v1
+    - name: Install toolchain
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        args=(--profile minimal)
+        for c in $COMPONENTS; do args+=(--component "$c"); done
+        for t in $TARGETS; do args+=(--target "$t"); done
+        rustup toolchain install "$RUSTUP_TOOLCHAIN" "${args[@]}"
+    - name: Compiled dependencies
+      if: inputs.cache != ''
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache }}
+        workspaces: ${{ inputs.workspaces }}

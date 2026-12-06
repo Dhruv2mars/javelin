@@ -20,10 +20,7 @@ type Output = { stdout: string; stderr: string; code: number };
 
 async function run(cmd: string[], cwd: string, env: Record<string, string> = {}): Promise<Output> {
   const proc = Bun.spawn(cmd, { cwd, env: { ...process.env, ...env }, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   return { stdout, stderr, code: await proc.exited };
 }
 
@@ -48,12 +45,20 @@ async function nodeState(repository: string) {
   const response = await fetch(`${base}/admin/r/${repository}/state`, {
     headers: { authorization: `Bearer ${adminToken}` },
   });
-  return { status: response.status, body: await response.json() as any };
+  return { status: response.status, body: (await response.json()) as any };
 }
 
 const wrangler = Bun.spawn(
-  [join(here, "node_modules/.bin/wrangler"), "dev", "--port", String(port), "--persist-to", join(scratch, "state"),
-    "--var", `NODE_ADMIN_TOKEN:${adminToken}`],
+  [
+    join(here, "node_modules/.bin/wrangler"),
+    "dev",
+    "--port",
+    String(port),
+    "--persist-to",
+    join(scratch, "state"),
+    "--var",
+    `NODE_ADMIN_TOKEN:${adminToken}`,
+  ],
   // Inherited, so wrangler never blocks on a full pipe; the logs show in the run output.
   { cwd: here, stdout: "inherit", stderr: "inherit" },
 );
@@ -64,7 +69,18 @@ try {
 
   // 1. Rust conformance suite against workerd.
   const suite = await run(
-    ["cargo", "test", "--locked", "-p", "javelin-node-worker", "--test", "workerd", "--", "--ignored", "--test-threads=1"],
+    [
+      "cargo",
+      "test",
+      "--locked",
+      "-p",
+      "javelin-node-worker",
+      "--test",
+      "workerd",
+      "--",
+      "--ignored",
+      "--test-threads=1",
+    ],
     repoRoot,
     { JAVELIN_NODE_URL: base, JAVELIN_NODE_ADMIN_TOKEN: adminToken },
   );
@@ -87,8 +103,19 @@ try {
 
   const create = (operation: string, node: string, token = adminToken) =>
     run(
-      [javelin, "--json", "repo", "create", "acme/app", "--operation", operation,
-        "--provider", "cloudflare", "--node-url", node],
+      [
+        javelin,
+        "--json",
+        "repo",
+        "create",
+        "acme/app",
+        "--operation",
+        operation,
+        "--provider",
+        "cloudflare",
+        "--node-url",
+        node,
+      ],
       here,
       { ...env, JAVELIN_NODE_ADMIN_TOKEN: token },
     );
@@ -100,8 +127,10 @@ try {
 
   // A retry that names another node is refused before anything is provisioned there.
   const elsewhere = await create("op-create-1", "http://127.0.0.1:1");
-  check(elsewhere.code !== 0 && JSON.parse(elsewhere.stderr).error.code === "operation_id_reused",
-    "retry naming another node is refused as operation_id_reused");
+  check(
+    elsewhere.code !== 0 && JSON.parse(elsewhere.stderr).error.code === "operation_id_reused",
+    "retry naming another node is refused as operation_id_reused",
+  );
 
   // The retry with the same operation ID and node resumes and completes.
   const retry = await create("op-create-1", base);
@@ -120,8 +149,10 @@ try {
   // The same operation again returns the same repository and changes nothing.
   const repeat = await create("op-create-1", base);
   const repeated = JSON.parse(repeat.stdout);
-  check(repeat.code === 0 && repeated.repository === repository && repeated.created === false,
-    "repeat with the same operation returns the same repository");
+  check(
+    repeat.code === 0 && repeated.repository === repository && repeated.created === false,
+    "repeat with the same operation returns the same repository",
+  );
   check((await nodeState(repository)).body.permissions?.epoch === 1, "repeat leaves permissions at epoch 1");
 
   // A different operation for the same name is refused.

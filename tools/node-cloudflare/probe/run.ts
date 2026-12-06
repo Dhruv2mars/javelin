@@ -17,7 +17,12 @@ const token = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.to
 const results: Record<string, unknown> = { date: new Date().toISOString() };
 
 async function sh(args: string[], stdin?: string): Promise<string> {
-  const proc = Bun.spawn([wrangler, ...args], { cwd: here, stdin: stdin ? new TextEncoder().encode(stdin) : "ignore", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([wrangler, ...args], {
+    cwd: here,
+    stdin: stdin ? new TextEncoder().encode(stdin) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   if ((await proc.exited) !== 0) throw new Error(`wrangler ${args[0]} failed:\n${out}\n${err}`);
   return out;
@@ -39,7 +44,13 @@ try {
   // About 4 ns per iteration on current hardware: 1e8 is several hundred ms of CPU, 2e9
   // several seconds. Exact CPU per request is in the account's Workers analytics.
   const cpu: { where: string; n: number; status: number }[] = [];
-  for (const [where, n, times] of [["worker", 1e4, 1], ["worker", 1e8, 3], ["worker", 1e9, 2], ["object", 1e4, 1], ["object", 2e9, 2]] as const) {
+  for (const [where, n, times] of [
+    ["worker", 1e4, 1],
+    ["worker", 1e8, 3],
+    ["worker", 1e9, 2],
+    ["object", 1e4, 1],
+    ["object", 2e9, 2],
+  ] as const) {
     for (let i = 0; i < times; i++) {
       const path = where === "worker" ? `/worker/burn?n=${n}` : `/object/cpu/burn?n=${n}`;
       const { status } = await call(path);

@@ -5,14 +5,14 @@ connected. The browser reads a repository's node directly over
 protocol v2 (`POST {node}/v2/r/{repository}`), with no Javelin-run server in between
 (`docs/build-contract.md`, Hosting ownership). Public repositories need no account (D24).
 
-| Page | URL |
-| --- | --- |
-| Landing: what Javelin is, install status, open a repository by node URL and ID | `/` |
-| Repository home: files at the head, README rendered | `/OWNER/REPO` |
-| Directory at a version | `/OWNER/REPO/tree/N/PATH` |
-| File at a version (highlighted text, notice for binary) | `/OWNER/REPO/file/N/PATH` |
-| History, newest first: number, ID, attribution, changed paths | `/OWNER/REPO/history` |
-| Version: its changeset as a diff against the parent | `/OWNER/REPO/version/N` |
+| Page                                                                           | URL                       |
+| ------------------------------------------------------------------------------ | ------------------------- |
+| Landing: what Javelin is, install status, open a repository by node URL and ID | `/`                       |
+| Repository home: files at the head, README rendered                            | `/OWNER/REPO`             |
+| Directory at a version                                                         | `/OWNER/REPO/tree/N/PATH` |
+| File at a version (highlighted text, notice for binary)                        | `/OWNER/REPO/file/N/PATH` |
+| History, newest first: number, ID, attribution, changed paths                  | `/OWNER/REPO/history`     |
+| Version: its changeset as a diff against the parent                            | `/OWNER/REPO/version/N`   |
 
 The forge checks every object it reads against its ID, and each version's ID against its
 parent's ID, root and changeset, so it trusts the node for availability, not content.

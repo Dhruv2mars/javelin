@@ -92,11 +92,14 @@ async function ok(args, cwd) {
 // Processes the probe keeps alive on purpose (a create held at the store lock, a lock holder).
 const deliberate = new Set();
 function javelinProcesses() {
+  const pid = l => Number(l.startsWith('"') ? l.split('","')[1] : l.split(/\s+/)[0]);
   let lines;
   if (win && !script) lines = spawnSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${basename(javelin)}`], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.toLowerCase().includes(basename(javelin).toLowerCase()));
-  else if (win) lines = spawnSync('powershell', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | % { "$($_.ProcessId) $($_.CommandLine)" }'], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.includes(javelin) && !l.includes('gate2.mjs'));
+  // The reference model runs under this runtime: any other process of its image is a model
+  // process (stricter than matching command lines). One PowerShell CIM query per command cost
+  // about a second on Windows runners; tasklist answers in a fraction of that.
+  else if (win) lines = spawnSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${basename(process.execPath)}`], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.toLowerCase().includes(basename(process.execPath).toLowerCase()) && pid(l) !== process.pid);
   else lines = spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.includes(javelin) && !l.includes('gate2.mjs') && !l.trim().startsWith(`${process.pid} `));
-  const pid = l => Number(l.startsWith('"') ? l.split('","')[1] : l.split(/\s+/)[0]);
   return lines.map(l => l.trim()).filter(l => l && !deliberate.has(pid(l)));
 }
 

@@ -75,10 +75,7 @@ export async function verifiedRoot(client: NodeClient, version: number | null) {
   const parent = number > 0 ? await client.resolve(number - 1) : null;
   const { resolved, linked } = await client.verifiedVersion(number, parent);
   if (!linked) {
-    throw new ProtocolError(
-      "chain_mismatch",
-      `World ${number}'s ID does not hash from its parent, root and changeset`,
-    );
+    throw new ProtocolError("chain_mismatch", `World ${number}'s ID does not hash from its parent, root and changeset`);
   }
   return { at: resolved, head: Math.max(head.number, resolved.number) };
 }
@@ -234,12 +231,14 @@ function change(
   const status: Status = !before ? "added" : !after ? "deleted" : sameContent(before, after) ? "mode" : "modified";
   const side = (entry: FileEntry | null) => (entry ? contents(entry, bytes.get(entryBlob(entry))!) : null);
   const [old, now] = [side(before), side(after)];
-  const text = (c: Contents | null) => (c === null ? "" : c.kind === "text" ? c.text : c.kind === "symlink" ? c.target : null);
+  const text = (c: Contents | null) =>
+    c === null ? "" : c.kind === "text" ? c.text : c.kind === "symlink" ? c.target : null;
   const [a, b] = [text(old), text(now)];
   let note: string | null = null;
   let hunks: Hunk[] | null = null;
   if (status === "mode") note = modeNote(before!, after!);
-  else if (a === null || b === null) note = [old, now].some((c) => c?.kind === "large") ? "File too large to diff" : "Binary file changed";
+  else if (a === null || b === null)
+    note = [old, now].some((c) => c?.kind === "large") ? "File too large to diff" : "Binary file changed";
   else {
     hunks = diffLines(a, b);
     if (!hunks) note = "Diff too large to show";

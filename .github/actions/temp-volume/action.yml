@@ -1,0 +1,30 @@
+name: Throwaway temp volume
+description: >
+  Gives the job its own RAM-backed temp volume of the runner's native filesystem, so the
+  durable SQLite writes (synchronous=EXTRA, F_FULLFSYNC) the tests make cost what they cost on
+  a developer's SSD, not a cloud disk's flush (docs/ci.md). macOS: an APFS RAM disk. Windows:
+  an NTFS volume in a VHDX that lives on an ImDisk RAM disk (a plain ImDisk volume is not
+  registered with the Mount Manager, so std::fs::canonicalize fails there with "Incorrect function"). Linux keeps the runner's ext4 disk, whose flushes are already cheap;
+  the filesystem jobs and Gate 2 test the real volumes.
+runs:
+  using: composite
+  steps:
+    - name: APFS RAM disk
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        dev=$(hdiutil attach -nomount ram://8388608 | awk '{print $1}')
+        diskutil erasevolume APFS jvtmp "$dev" > /dev/null
+        mkdir -p /Volumes/jvtmp/tmp
+        echo "TMPDIR=/Volumes/jvtmp/tmp" >> "$GITHUB_ENV"
+    - name: NTFS RAM disk
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        choco install imdisk-toolkit -y --no-progress | Out-Null
+        imdisk -a -s 7G -m Q: -p "/fs:ntfs /q /y" | Out-Null
+        "create vdisk file=`"Q:\ram.vhdx`" maximum=6144 type=fixed`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=R" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+        diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Null
+        New-Item -ItemType Directory R:\tmp | Out-Null
+        "TMP=R:\tmp" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+        "TEMP=R:\tmp" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV

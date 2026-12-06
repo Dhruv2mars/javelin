@@ -19,7 +19,13 @@ test("every read message round-trips", () => {
     { type: "resolve", version: null },
     { type: "resolve", version: 7 },
     { type: "resolved", number: 2 ** 40, id: id(1), tree: id(2) },
-    { type: "get", items: [[Kind.Tree, id(3)], [Kind.Blob, id(4)]] },
+    {
+      type: "get",
+      items: [
+        [Kind.Tree, id(3)],
+        [Kind.Blob, id(4)],
+      ],
+    },
     { type: "objects", objects: [{ kind: Kind.Blob, id: id(5), bytes: Uint8Array.of(1, 2, 3) }] },
     { type: "changeset", version: 3, offset: 10 },
     { type: "changesetPart", total: 3, bytes: new TextEncoder().encode("{}x") },
@@ -103,7 +109,21 @@ test("noncanonical and unknown bodies are malformed", () => {
 
 test("tree chunks and changesets decode", async () => {
   const name = new TextEncoder().encode("a.txt");
-  const chunk = Uint8Array.from([0, 1, 0, name.length, ...name, ...hex(id(7)), 4, 0, 3, 0x73, 0x72, 0x63, ...hex(id(8))]);
+  const chunk = Uint8Array.from([
+    0,
+    1,
+    0,
+    name.length,
+    ...name,
+    ...hex(id(7)),
+    4,
+    0,
+    3,
+    0x73,
+    0x72,
+    0x63,
+    ...hex(id(8)),
+  ]);
   expect(decodeChunk(chunk)).toEqual({
     level: 0,
     items: [
@@ -112,7 +132,21 @@ test("tree chunks and changesets decode", async () => {
     ],
   });
   // Names must ascend.
-  const swapped = Uint8Array.from([0, 4, 0, 3, 0x73, 0x72, 0x63, ...hex(id(8)), 1, 0, name.length, ...name, ...hex(id(7))]);
+  const swapped = Uint8Array.from([
+    0,
+    4,
+    0,
+    3,
+    0x73,
+    0x72,
+    0x63,
+    ...hex(id(8)),
+    1,
+    0,
+    name.length,
+    ...name,
+    ...hex(id(7)),
+  ]);
   expect(() => decodeChunk(swapped)).toThrow(ProtocolError);
   expect(await objectId(Kind.Tree, Uint8Array.of(0))).toHaveLength(64);
   const changes = parseChangeset(
