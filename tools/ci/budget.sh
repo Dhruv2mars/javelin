@@ -3,7 +3,7 @@
 # The first step of every CI job records JOB_START; this runs as the last step.
 set -euo pipefail
 budget=${1:?usage: budget.sh SECONDS}
-: "${JOB_START:?the job's first step must record JOB_START}"
+: "${JOB_START:?the first step of the job must record JOB_START}"
 took=$(( $(date +%s) - JOB_START ))
 echo "job took ${took}s of its ${budget}s budget"
 if (( took > budget )); then
