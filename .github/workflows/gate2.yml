@@ -1,16 +1,16 @@
 name: Gate 2
 
 # Proves docs/build-contract.md gate 2 with the real javelin binary on every target filesystem,
-# one job per filesystem, as part of every CI run (ci.yml calls it after the release build and
-# passes its binaries). Each filesystem runs the harness twice, as an unprivileged user with
-# failing git/sudo/mount stand-ins first on PATH: first against the reference model (proves the
-# harness itself passes there), then against javelin. Negative controls run once per OS on a
-# clone-capable filesystem. See tools/workspace-probe/README.md and docs/ci.md.
+# as part of every CI run (os.yml calls it after the release build and passes its binaries).
+# Each filesystem runs the harness twice, in parallel jobs on fresh volumes, as an unprivileged
+# user with failing git/sudo/mount stand-ins first on PATH: against the reference model (proves
+# the harness itself passes there) and against javelin. Negative controls run once per OS on a
+# clone-capable filesystem, in a job of their own. See tools/workspace-probe/README.md and docs/ci.md.
 on:
   workflow_call:
     inputs:
       matrix:
-        description: JSON include list, one entry per filesystem of the calling OS.
+        description: JSON include list, one entry per filesystem and subject (reference, javelin, controls).
         type: string
         required: true
       os:
@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   gate2:
-    name: ${{ matrix.fs }}
+    name: ${{ matrix.fs }} / ${{ matrix.subject }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 10
     strategy:
@@ -119,44 +119,39 @@ jobs:
           icacls R:\gate2 /grant "${env:USERNAME}:(OI)(CI)F" | Out-Null
           "DIR=R:/gate2" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Prove gate 2 on ${{ matrix.fs }} as an unprivileged user
+      - name: Prove gate 2 on ${{ matrix.fs }} (${{ matrix.subject }}) as an unprivileged user
         env:
           FS: ${{ matrix.fs }}
+          SUBJECT: ${{ matrix.subject }}
           EXPECT: ${{ matrix.expect }}
           REFERENCE_EXPECT: ${{ matrix.reference }}
-          CONTROLS: ${{ matrix.controls }}
         run: |
-          set +e # run every subject, then fail on any NOT VERIFIED
+          set +e # record the verdict, then fail on NOT VERIFIED
           probe=tools/workspace-probe
           failed=()
-          { echo "## Gate 2 on $FS"; echo; echo "| Filesystem | Subject | Expect | Verdict |"; echo "|---|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## Gate 2 on $FS: $SUBJECT"; echo; echo "| Filesystem | Subject | Expect | Verdict |"; echo "|---|---|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
           $AS_USER bun $probe/gate2.mjs --privilege | tee "$EVIDENCE/privilege.json"
-          for subject in reference javelin; do
+          start=$SECONDS
+          if [[ $SUBJECT == controls ]]; then
+            $AS_USER bun $probe/gate2-controls.mjs --dir "$DIR/controls" --shims "$SHIMS" --fs "$FS" | tee "$EVIDENCE/$FS-controls.txt"
+            code=${PIPESTATUS[0]}
+            echo "| $FS | negative controls | lies caught | $([[ $code == 0 ]] && echo VERIFIED || echo "NOT VERIFIED ($code)") |" >> "$GITHUB_STEP_SUMMARY"
+            [[ $code == 0 ]] || failed+=("$FS/controls")
+          else
             # Product bugs the proof already found are listed with their finding; the reference
             # model must pass every check outright.
             bin=$JAVELIN seed=$SEED expect=$EXPECT bulk=128 known=(--known "$probe/gate2-known-failures.json")
-            [[ $subject == reference ]] && bin=$probe/gate2-reference.mjs seed=$probe/gate2-reference.mjs expect=$REFERENCE_EXPECT bulk=64 known=()
-            echo "::group::$FS / $subject"
-            start=$SECONDS
-            $AS_USER bun $probe/gate2.mjs --javelin "$bin" --seed "$seed" --dir "$DIR/$subject" --fs "$FS" --expect "$expect" \
-              --bulk-mb $bulk --shims "$SHIMS" --out "$EVIDENCE/$FS-$subject.json" "${known[@]}"
+            [[ $SUBJECT == reference ]] && bin=$probe/gate2-reference.mjs seed=$probe/gate2-reference.mjs expect=$REFERENCE_EXPECT bulk=64 known=()
+            $AS_USER bun $probe/gate2.mjs --javelin "$bin" --seed "$seed" --dir "$DIR/$SUBJECT" --fs "$FS" --expect "$expect" \
+              --bulk-mb $bulk --shims "$SHIMS" --out "$EVIDENCE/$FS-$SUBJECT.json" "${known[@]}"
             code=$?
-            echo "::endgroup::"
-            echo "$FS / $subject took $((SECONDS - start))s"
             verdict="NOT VERIFIED ($code)"
             [[ $code == 0 ]] && verdict=VERIFIED
             [[ $code == 3 ]] && verdict="NOT VERIFIED: known product failures only"
-            echo "| $FS | $subject | $expect | $verdict |" >> "$GITHUB_STEP_SUMMARY"
-            [[ $code == 0 || $code == 3 ]] || failed+=("$FS/$subject")
-          done
-          if [[ $CONTROLS == true ]]; then
-            echo "::group::$FS / negative controls"
-            $AS_USER bun $probe/gate2-controls.mjs --dir "$DIR/controls" --shims "$SHIMS" --fs "$FS" | tee "$EVIDENCE/$FS-controls.txt"
-            code=${PIPESTATUS[0]}
-            echo "::endgroup::"
-            echo "| $FS | negative controls | lies caught | $([[ $code == 0 ]] && echo VERIFIED || echo "NOT VERIFIED ($code)") |" >> "$GITHUB_STEP_SUMMARY"
-            [[ $code == 0 ]] || failed+=("$FS/controls")
+            echo "| $FS | $SUBJECT | $expect | $verdict |" >> "$GITHUB_STEP_SUMMARY"
+            [[ $code == 0 || $code == 3 ]] || failed+=("$FS/$SUBJECT")
           fi
+          echo "$FS / $SUBJECT took $((SECONDS - start))s"
           invoked=("$SHIMS"/invoked-*)
           [[ -e ${invoked[0]} ]] && { echo "stand-ins invoked: ${invoked[*]}"; failed+=(shims); }
           (( ${#failed[@]} == 0 )) || { echo "failed: ${failed[*]}"; exit 1; }
@@ -165,7 +160,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate2-${{ matrix.fs }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: gate2-${{ matrix.fs }}-${{ matrix.subject }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.EVIDENCE }}
           if-no-files-found: error
           retention-days: 30

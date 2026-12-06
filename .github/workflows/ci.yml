@@ -83,7 +83,7 @@ jobs:
       label: Linux
       shards: '[0,1]'
       workspace: '[{"fs":"ext4","expect":"copy"},{"fs":"xfs","expect":"file_clone"},{"fs":"btrfs","expect":"snapshot"}]'
-      gate2: '[{"fs":"ext4","expect":"copy","reference":"copy","budget":240},{"fs":"xfs","expect":"shared","reference":"shared","budget":240},{"fs":"btrfs","expect":"shared","reference":"shared","controls":true,"budget":300}]'
+      gate2: '[{"fs":"ext4","subject":"reference","expect":"copy","reference":"copy","budget":150},{"fs":"ext4","subject":"javelin","expect":"copy","reference":"copy","budget":180},{"fs":"xfs","subject":"reference","expect":"shared","reference":"shared","budget":150},{"fs":"xfs","subject":"javelin","expect":"shared","reference":"shared","budget":180},{"fs":"btrfs","subject":"reference","expect":"shared","reference":"shared","budget":150},{"fs":"btrfs","subject":"javelin","expect":"shared","reference":"shared","budget":180},{"fs":"btrfs","subject":"controls","expect":"shared","reference":"shared","budget":150}]'
       budgets: '{"build":150,"test":150,"release":180,"packager":900,"package":360,"repro":420,"smoke":180}'
       forge: true
 
@@ -95,7 +95,7 @@ jobs:
       label: macOS
       shards: '[0,1]'
       workspace: '[{"fs":"apfs","expect":"directory_clone"}]'
-      gate2: '[{"fs":"apfs","expect":"shared","reference":"shared","controls":true,"budget":420}]'
+      gate2: '[{"fs":"apfs","subject":"reference","expect":"shared","reference":"shared","budget":180},{"fs":"apfs","subject":"javelin","expect":"shared","reference":"shared","budget":270},{"fs":"apfs","subject":"controls","expect":"shared","reference":"shared","budget":240}]'
       budgets: '{"build":180,"test":150,"release":180,"packager":900,"package":420,"repro":480,"smoke":180}'
 
   windows:
@@ -107,8 +107,8 @@ jobs:
       shards: '[0,1,2,3]'
       workspace: '[{"fs":"ntfs","expect":"copy"},{"fs":"refs","expect":"file_clone"}]'
       # The reference model always byte-copies on Windows; only javelin is held to sharing there.
-      gate2: '[{"fs":"ntfs","expect":"copy","reference":"copy","budget":420},{"fs":"refs","expect":"shared","reference":"copy","controls":true,"budget":600}]'
-      budgets: '{"build":300,"test":150,"release":300,"packager":1500,"package":600,"repro":780,"smoke":180}'
+      gate2: '[{"fs":"ntfs","subject":"reference","expect":"copy","reference":"copy","budget":330},{"fs":"ntfs","subject":"javelin","expect":"copy","reference":"copy","budget":240},{"fs":"refs","subject":"reference","expect":"shared","reference":"copy","budget":360},{"fs":"refs","subject":"javelin","expect":"shared","reference":"copy","budget":420},{"fs":"refs","subject":"controls","expect":"shared","reference":"copy","budget":360}]'
+      budgets: '{"build":300,"test":180,"release":300,"packager":1500,"package":600,"repro":780,"smoke":180}'
 
   # The managed node (U13): the Worker on workerd, then repo create end to end against it.
   # Local only; no Cloudflare account or credentials are used.

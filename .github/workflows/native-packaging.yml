@@ -29,10 +29,28 @@ env:
 
 jobs:
   # The packager's lints and tests (they build the real CLI with the production command).
+  # Three groups in parallel, split by the clean CLI builds they make: the shared build and the
+  # upgrade build; `pack repro`'s two builds; the path and changed-source builds. A named test
+  # must run in its group (the count check), and the first group skips only those names, so a
+  # renamed or new test runs there.
   packager:
-    name: Packager tests
+    name: Packager tests (${{ matrix.group }})
     runs-on: ${{ inputs.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: shared
+            args: --all-targets -- --skip repro_builds_two_directories_and_reports_honestly --skip build_works_when_paths_contain_spaces_and_quotes --skip build_refuses_sources_changed_during_cargo_and_removes_stale_record
+            names: ''
+          - group: repro
+            args: --test packaging -- --exact repro_builds_two_directories_and_reports_honestly
+            names: repro_builds_two_directories_and_reports_honestly
+          - group: paths
+            args: --test packaging -- --exact build_works_when_paths_contain_spaces_and_quotes build_refuses_sources_changed_during_cargo_and_removes_stale_record
+            # The changed-source test wraps Cargo with a shell script: Unix only.
+            names: build_works_when_paths_contain_spaces_and_quotes build_refuses_sources_changed_during_cargo_and_removes_stale_record
     defaults:
       run:
         shell: bash
@@ -52,6 +70,9 @@ jobs:
           cache: packager
           workspaces: tools/native-packaging -> target
       - name: Lint and test the packager against the real CLI
+        env:
+          ARGS: ${{ matrix.args }}
+          NAMES: ${{ matrix.names }}
         run: |
           mkdir -p ci-logs
           # clippy-driver as the workspace wrapper lints the packager while its tests build
@@ -59,7 +80,16 @@ jobs:
           RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
           export RUSTC_WORKSPACE_WRAPPER
           export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
-          cargo test --locked --all-targets --manifest-path tools/native-packaging/Cargo.toml -- --nocapture 2>&1 | tee ci-logs/packager-test.log
+          # shellcheck disable=SC2086 # ARGS is a list of cargo test arguments
+          cargo test --locked --manifest-path tools/native-packaging/Cargo.toml $ARGS --nocapture 2>&1 | tee ci-logs/packager-test.log
+          if [[ -n $NAMES ]]; then
+            # One test binary ran; it must have passed exactly the named tests this OS compiles.
+            want=$(( $(wc -w <<< "$NAMES") ))
+            [[ $RUNNER_OS == Windows && $NAMES == *build_refuses_sources_changed* ]] && want=$((want - 1))
+            got=0
+            while read -r n; do got=$((got + n)); done < <(grep -oE '^test result: ok\. [0-9]+ passed' ci-logs/packager-test.log | grep -oE '[0-9]+')
+            [[ $got == "$want" ]] || { echo "::error::this group ran $got tests, not its $want named ones"; exit 1; }
+          fi
       # The tests' CLI builds live in target/tmp and must stay clean builds: keep them out of the
       # dependency cache that rust-cache saves after this job.
       - name: Drop the tests' CLI builds before the cache is saved
@@ -69,7 +99,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-packager-logs-${{ inputs.os }}-${{ github.run_attempt }}
+          name: native-packager-logs-${{ inputs.os }}-${{ matrix.group }}-${{ github.run_attempt }}
           path: ci-logs/
           retention-days: 14
           if-no-files-found: warn
