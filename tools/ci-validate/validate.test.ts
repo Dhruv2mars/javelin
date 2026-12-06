@@ -35,7 +35,7 @@ function readmeExpectations() {
 
 test("validator_fixtures_match_readme", async () => {
   const rows = readmeExpectations();
-  const fixtures = readdirSync(EXAMPLES).filter((f) => /^\d\d-.*\.yml$/.test(f)).sort();
+  const fixtures = readdirSync(EXAMPLES).filter((f) => /^\d\d-.*\.yml$/.test(f)).toSorted();
   expect(rows.map((r) => r.name)).toEqual(fixtures);
 
   const { exitCode, findings } = await runCli(fixtures.map((f) => join(EXAMPLES, f)));

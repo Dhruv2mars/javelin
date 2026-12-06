@@ -43,7 +43,7 @@ export function contents(entry: FileEntry, bytes: Uint8Array): Contents {
 
 /** Directories first, then files, each in name order. */
 function sorted(items: TreeItem[]): TreeItem[] {
-  return [...items].sort((a, b) => (a.type === b.type ? 0 : a.type === "dir" ? -1 : 1));
+  return [...items].toSorted((a, b) => (a.type === b.type ? 0 : a.type === "dir" ? -1 : 1));
 }
 
 export type DirectoryPage = {

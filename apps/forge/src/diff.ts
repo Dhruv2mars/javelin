@@ -122,7 +122,7 @@ function search(
     x = prevX;
     y = prevY;
   }
-  return out.reverse();
+  return out.toReversed();
 }
 
 /** Changed regions of `a` → `b`, each with up to three lines of context, or null when the

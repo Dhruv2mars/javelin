@@ -22,7 +22,7 @@ async function gh(path: string): Promise<any> {
 }
 const secs = (a?: string, b?: string) => (a && b ? (Date.parse(b) - Date.parse(a)) / 1000 : NaN);
 const pct = (xs: number[], p: number) => {
-  const s = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  const s = xs.filter((x) => Number.isFinite(x)).toSorted((a, b) => a - b);
   if (!s.length) return NaN;
   return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)];
 };
@@ -72,7 +72,7 @@ const summary = {
   runs: runs.length,
   window: [runs.at(-1)?.created_at, runs[0]?.created_at],
   workflows: Object.fromEntries(Object.entries(wall).map(([k, v]) => [k, { n: v.length, p50: pct(v, 50), p95: pct(v, 95), billedMinutesPerRun: Math.round((minutes[k] ?? 0) / Math.max(1, v.length)) }])),
-  jobs: [...byJob].map(([k, v]) => ({ job: k, n: v.length, queueP50: pct(v.map((r) => r.queue), 50), queueP95: pct(v.map((r) => r.queue), 95), setupP50: pct(v.map((r) => r.setup), 50), setupP95: pct(v.map((r) => r.setup), 95), p50: pct(v.map((r) => r.total), 50), p95: pct(v.map((r) => r.total), 95) })).sort((a, b) => b.p50 - a.p50),
+  jobs: [...byJob].map(([k, v]) => ({ job: k, n: v.length, queueP50: pct(v.map((r) => r.queue), 50), queueP95: pct(v.map((r) => r.queue), 95), setupP50: pct(v.map((r) => r.setup), 50), setupP95: pct(v.map((r) => r.setup), 95), p50: pct(v.map((r) => r.total), 50), p95: pct(v.map((r) => r.total), 95) })).toSorted((a, b) => b.p50 - a.p50),
 };
 if (json) console.log(JSON.stringify(summary, null, 2));
 else {

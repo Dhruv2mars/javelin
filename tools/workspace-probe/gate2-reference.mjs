@@ -128,7 +128,7 @@ function verifyBlobs(s) {
 }
 
 function changed(a, b) {
-  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(p => JSON.stringify(a[p] ?? null) !== JSON.stringify(b[p] ?? null)).sort();
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(p => JSON.stringify(a[p] ?? null) !== JSON.stringify(b[p] ?? null)).toSorted();
 }
 
 // `all` is the whole tree, so a symlink to a directory outside `m` still gets its type.

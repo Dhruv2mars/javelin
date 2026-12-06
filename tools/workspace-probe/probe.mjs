@@ -73,7 +73,7 @@ async function snapshot(root) {
     if (stat.isSymbolicLink()) rows.push([relative, 'symlink', await fs.readlink(path)]);
     else if (stat.isDirectory()) {
       rows.push([relative, 'directory']);
-      for (const name of (await fs.readdir(path)).sort()) await visit(join(relative, name));
+      for (const name of (await fs.readdir(path)).toSorted()) await visit(join(relative, name));
     } else {
       assert.ok(stat.isFile(), `unsupported fixture entry ${relative}`);
       bytes += stat.size;
@@ -188,8 +188,8 @@ async function behavior(base, a, b, c, clone) {
     assert.deepEqual(await snapshot(b), original);
   });
   await check('directory-traversal', async () => {
-    const paths = (await command(['find', '.', '-type', 'f'], a)).trim().split('\n').sort();
-    assert.deepEqual(paths, ['./README.txt', './bytes.bin', './created.txt', './main.c', './renamed-dir/nested.txt', './value.h'].sort());
+    const paths = (await command(['find', '.', '-type', 'f'], a)).trim().split('\n').toSorted();
+    assert.deepEqual(paths, ['./README.txt', './bytes.bin', './created.txt', './main.c', './renamed-dir/nested.txt', './value.h'].toSorted());
   });
   await check('relative-symlink', async () => {
     assert.equal(await fs.readlink(join(a, 'inside-link')), 'README.txt');

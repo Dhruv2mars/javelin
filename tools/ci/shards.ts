@@ -26,7 +26,7 @@ export function listed(list: any): string[] {
     const entries: [string, any][] = Array.isArray(cases) ? cases.map((c: any) => [c.name, c]) : Object.entries(cases);
     for (const [name, c] of entries) if (!c.ignored) out.push(key(binary, name));
   }
-  return out.sort();
+  return out.toSorted();
 }
 
 export function junitTests(xml: string): { id: string; seconds: number; ok: boolean }[] {
@@ -43,7 +43,7 @@ export function junitTests(xml: string): { id: string; seconds: number; ok: bool
 const unxml = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 
 export function plan(tests: string[], timings: Record<string, number>, shards: number): Plan {
-  const known = tests.map((t) => timings[t]).filter((x): x is number => typeof x === "number").sort((a, b) => a - b);
+  const known = tests.map((t) => timings[t]).filter((x): x is number => typeof x === "number").toSorted((a, b) => a - b);
   const fallback = known.length ? known[Math.floor(known.length / 2)] : 1;
   const cost = (t: string) => Math.max(0.05, timings[t] ?? fallback);
   const total = tests.reduce((s, t) => s + cost(t), 0);
@@ -124,7 +124,7 @@ if (import.meta.main) {
     // Smoothed: half the new measurement, half the history; tests no longer run are dropped.
     const out: Record<string, number> = {};
     for (const [t, s] of Object.entries(fresh)) out[t] = Math.round((old[t] === undefined ? s : (old[t] + s) / 2) * 1000) / 1000;
-    writeFileSync(need("--out"), JSON.stringify(out, Object.keys(out).sort(), 1));
+    writeFileSync(need("--out"), JSON.stringify(out, Object.keys(out).toSorted(), 1));
     console.log(`timings: ${Object.keys(out).length} tests from ${files.length} JUnit files`);
   } else die("usage: plan | filter | check | merge");
 }

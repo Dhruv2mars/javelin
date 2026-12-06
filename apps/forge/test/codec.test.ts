@@ -65,7 +65,7 @@ test("encodings match the Rust codec byte for byte", () => {
   // ReadDisclosure is its tag. An outsider's Disclosure: delayed, no delay, frontier 2, no
   // embargoes.
   expect(encode({ type: "readDisclosure" })).toEqual(hex("48"));
-  expect(decode(hex(`4901000000000000000000${"00000000000000" + "02"}00000000`))).toEqual({
+  expect(decode(hex(`4901000000000000000000000000000000000200000000`))).toEqual({
     type: "disclosure",
     delayed: true,
     delay: null,

@@ -28,9 +28,7 @@ export function openTarget(
   if (!validTarget(t)) {
     return { ok: false, error: "A repository ID is 1 to 128 letters, digits, dots, colons, dashes or underscores." };
   }
-  try {
-    new URL(t.node);
-  } catch {
+  if (!URL.canParse(t.node)) {
     return { ok: false, error: "That node address isn't a valid URL. Check the host and port." };
   }
   const key = name.trim() || defaultName(t);
@@ -64,7 +62,7 @@ export function rememberedRepositories(storage: Storage | null): [string, Target
       // a corrupt entry is skipped
     }
   }
-  return out.sort(([a], [b]) => a.localeCompare(b));
+  return out.toSorted(([a], [b]) => a.localeCompare(b));
 }
 
 // Versions 7 to 13 on the line, 116 apart; the public frontier sits between 10 and 11.

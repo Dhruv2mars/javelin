@@ -41,7 +41,7 @@ export function affected(files: string[], graph: Graph): Affected {
   const touched = new Set<string>();
   const lanes = new Set<string>();
   // Longest directory first, so crates/x wins over the root package at "".
-  const byDir = [...graph.packages].sort((a, b) => b.dir.length - a.dir.length);
+  const byDir = [...graph.packages].toSorted((a, b) => b.dir.length - a.dir.length);
   for (const f of files) {
     if (EVERYTHING.some((r) => r.test(f))) {
       reasons.push(`${f}: affects every build`);

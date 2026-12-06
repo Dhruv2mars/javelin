@@ -2,7 +2,8 @@
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "categories": {
     "correctness": "error",
-    "suspicious": "error"
+    "suspicious": "error",
+    "perf": "error"
   },
   "env": {
     "browser": true,
@@ -10,13 +11,9 @@
     "es2024": true
   },
   "rules": {
-    "unicorn/no-array-sort": "off",
+    "eslint/no-await-in-loop": "off",
     "unicorn/consistent-function-scoping": "off",
-    "eslint/no-shadow": "off",
-    "unicorn/no-array-reverse": "off",
-    "eslint/no-useless-concat": "off",
-    "eslint/no-new": "off",
-    "eslint/no-unmodified-loop-condition": "off"
+    "eslint/no-shadow": "off"
   },
   "ignorePatterns": [
     "**/node_modules/**",

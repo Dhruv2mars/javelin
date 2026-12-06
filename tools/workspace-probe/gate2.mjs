@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const win = process.platform === 'win32';
-const opts = Object.fromEntries(process.argv.slice(2).reduce((pairs, a, i, all) => a.startsWith('--') ? [...pairs, [a.slice(2), all[i + 1]?.startsWith('--') || all[i + 1] === undefined ? 'true' : all[i + 1]]] : pairs, []));
+const opts = Object.fromEntries(process.argv.slice(2).flatMap((a, i, all) => a.startsWith('--') ? [[a.slice(2), all[i + 1]?.startsWith('--') || all[i + 1] === undefined ? 'true' : all[i + 1]]] : []));
 if (opts.privilege) { console.log(JSON.stringify(privilege())); process.exit(0); }
 for (const required of ['javelin', 'seed', 'dir', 'fs', 'expect', 'out']) if (!opts[required]) { console.error(`missing --${required}`); process.exit(2); }
 const javelin = resolve(opts.javelin);
@@ -275,8 +275,8 @@ function explicitRefusal(r, paths) {
 }
 
 // ---- main ---------------------------------------------------------------------------
-const mounts = () => process.platform === 'linux' ? fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map(l => l.split(' ')[4]).sort().join('\n')
-  : process.platform === 'darwin' ? spawnSync('/sbin/mount', { encoding: 'utf8' }).stdout.split('\n').map(l => l.split(' (')[0]).sort().join('\n') : null;
+const mounts = () => process.platform === 'linux' ? fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map(l => l.split(' ')[4]).toSorted().join('\n')
+  : process.platform === 'darwin' ? spawnSync('/sbin/mount', { encoding: 'utf8' }).stdout.split('\n').map(l => l.split(' (')[0]).toSorted().join('\n') : null;
 fs.mkdirSync(root, { recursive: true });
 assert(fs.readdirSync(root).length === 0, `--dir ${root} must be empty`);
 const mountsBefore = mounts();
@@ -504,7 +504,7 @@ try {
 
   await check('tools', 'layer-on-repository-volume', () => {
     // A btrfs snapshot is its own subvolume with its own st_dev; compare mounts on Linux.
-    const mountOf = p => fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map(l => l.split(' ')[4]).filter(m => m && (p === m || p.startsWith(m.endsWith('/') ? m : `${m}/`))).sort((x, y) => y.length - x.length)[0];
+    const mountOf = p => fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').map(l => l.split(' ')[4]).filter(m => m && (p === m || p.startsWith(m.endsWith('/') ? m : `${m}/`))).toSorted((x, y) => y.length - x.length)[0];
     const same = process.platform === 'linux' ? mountOf(fs.realpathSync(a.path)) === mountOf(fs.realpathSync(repo)) : fs.statSync(a.path).dev === fs.statSync(repo).dev;
     assert(same, `Layer ${a.path} is not on the repository volume`);
     return a.path;
@@ -616,6 +616,7 @@ try {
     let exited = false;
     const done = new Promise(r => writer.on('exit', code => { exited = true; r(code); }));
     // Captures start once both files hold a complete version, so every one should hold them.
+    // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- the exit handler sets exited
     for (const deadline = Date.now() + 30000; !output.includes('ready\n') && !exited && Date.now() < deadline;) await sleep(20);
     if (!output.includes('ready\n')) { writer.kill(); throw new Error(`writer never became ready: ${exited ? `exited ${await done}` : 'no first version within 30 s'}`); }
     // At least 3 s of rewrites and at least 4 distinct checkpoints taken while they run.
@@ -623,6 +624,7 @@ try {
     let uncertain = 0, captures = 0;
     const started = Date.now();
     try {
+      // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- the exit handler sets exited
       while (!exited && (Date.now() - started < 3000 || during.length < 4) && Date.now() - started < 90000) {
         const r = await S.checkpoint(repo, 'layer-a');
         captures++;

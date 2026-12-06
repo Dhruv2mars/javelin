@@ -144,6 +144,7 @@ function tokenize(text: string, lang: Language): Token[] {
     if (lang.strings.includes(ch)) {
       flush();
       let j = i + 1;
+      // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- j advances; ch is the quote
       while (j < text.length && text[j] !== ch && (ch === "`" || text[j] !== "\n")) j += text[j] === "\\" ? 2 : 1;
       out.push({ cls: "s", text: text.slice(i, Math.min(j + 1, text.length)) });
       i = j + 1;

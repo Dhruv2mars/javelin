@@ -33,7 +33,7 @@ check "tools/ci tests" bash -c 'cd tools/ci && bun test'
 check "CI workflow validator tests (git shim first)" bash -c 'cd tools/ci-validate && bun install --frozen-lockfile --silent && PATH="$GIT_SHIM:$PATH" bun test && test ! -e "$GIT_SHIM/invoked"'
 check "TypeScript: apps/forge (check, fmt)" ts apps/forge
 check "TypeScript: tools/node-cloudflare (check, fmt)" ts tools/node-cloudflare
-check "TypeScript: lint (oxlint)" bunx --bun oxlint@1 -c .oxlintrc.json apps/forge tools/node-cloudflare tools/ci-validate tools/ci tools/acceptance tools/ci-audit
+check "TypeScript: lint (oxlint)" bunx --bun oxlint@1 -c .oxlintrc.json --deny-warnings apps/forge tools/node-cloudflare tools/ci-validate tools/ci tools/acceptance tools/ci-audit tools/workspace-probe packages
 
 if (( ${#failed[@]} )); then
   printf '\n%s check(s) failed:\n' "${#failed[@]}"; printf '  - %s\n' "${failed[@]}"

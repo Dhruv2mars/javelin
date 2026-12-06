@@ -13,7 +13,7 @@ test("listed skips ignored tests and handles both list shapes", () => {
 test("plan partitions every test exactly once and balances by time", () => {
   const tests = listed(list);
   const p = plan(tests, { "a::x t1": 10, "a::x t2": 1, "b m::u": 5, "b m::v": 5 }, 2);
-  expect(p.shards.flatMap((s) => s.tests).sort()).toEqual(tests);
+  expect(p.shards.flatMap((s) => s.tests).toSorted()).toEqual(tests);
   expect(Math.max(...p.shards.map((s) => s.seconds))).toBeLessThanOrEqual(11);
 });
 
