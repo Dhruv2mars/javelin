@@ -29,8 +29,8 @@ env:
 
 jobs:
   # The packager's lints and tests (they build the real CLI with the production command).
-  # Three groups in parallel, split by the clean CLI builds they make: the shared build and the
-  # upgrade build; `pack repro`'s two builds; the path and changed-source builds. A named test
+  # Four groups in parallel, split by the clean CLI builds they make: the shared build; the
+  # upgrade test's two; `pack repro`'s two; the path and changed-source builds. A named test
   # must run in its group (the count check), and the first group skips only those names, so a
   # renamed or new test runs there.
   packager:
@@ -42,8 +42,11 @@ jobs:
       matrix:
         include:
           - group: shared
-            args: --all-targets -- --skip repro_builds_two_directories_and_reports_honestly --skip build_works_when_paths_contain_spaces_and_quotes --skip build_refuses_sources_changed_during_cargo_and_removes_stale_record
+            args: --all-targets -- --skip repro_builds_two_directories_and_reports_honestly --skip build_works_when_paths_contain_spaces_and_quotes --skip build_refuses_sources_changed_during_cargo_and_removes_stale_record --skip upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
             names: ''
+          - group: upgrade
+            args: --test packaging -- --exact upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
+            names: upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
           - group: repro
             args: --test packaging -- --exact repro_builds_two_directories_and_reports_honestly
             names: repro_builds_two_directories_and_reports_honestly
