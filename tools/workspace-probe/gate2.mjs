@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const win = process.platform === 'win32';
@@ -59,7 +60,16 @@ function assert(ok, message) { if (!ok) throw new Error(message); }
 const want = clause => !only || only.has(clause);
 
 // ---- running javelin ----------------------------------------------------------------
-function argvFor(args) { return script ? [process.execPath, javelin, ...args] : [javelin, ...args]; }
+// On Windows the reference model runs under a copy of this runtime with a name of its own, so
+// the lingering-process check can name its processes by image (tasklist sees no command lines,
+// and a CIM query per command cost about a second on Windows runners).
+const modelRuntime = script && win ? (() => {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'gate2-model-'));
+  const exe = join(dir, 'javelin-model.exe');
+  fs.copyFileSync(process.execPath, exe);
+  return exe;
+})() : process.execPath;
+function argvFor(args) { return script ? [modelRuntime, javelin, ...args] : [javelin, ...args]; }
 function launch(args, cwd) {
   const [cmd, ...rest] = argvFor([...args, '--json']);
   const child = spawn(cmd, rest, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -94,11 +104,8 @@ const deliberate = new Set();
 function javelinProcesses() {
   const pid = l => Number(l.startsWith('"') ? l.split('","')[1] : l.split(/\s+/)[0]);
   let lines;
-  if (win && !script) lines = spawnSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${basename(javelin)}`], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.toLowerCase().includes(basename(javelin).toLowerCase()));
-  // The reference model runs under this runtime: any other process of its image is a model
-  // process (stricter than matching command lines). One PowerShell CIM query per command cost
-  // about a second on Windows runners; tasklist answers in a fraction of that.
-  else if (win) lines = spawnSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${basename(process.execPath)}`], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.toLowerCase().includes(basename(process.execPath).toLowerCase()) && pid(l) !== process.pid);
+  const image = basename(script ? modelRuntime : javelin);
+  if (win) lines = spawnSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', `IMAGENAME eq ${image}`], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.toLowerCase().includes(image.toLowerCase()));
   else lines = spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n').filter(l => l.includes(javelin) && !l.includes('gate2.mjs') && !l.trim().startsWith(`${process.pid} `));
   return lines.map(l => l.trim()).filter(l => l && !deliberate.has(pid(l)));
 }
