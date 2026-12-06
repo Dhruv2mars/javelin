@@ -737,6 +737,10 @@ impl Repository {
             };
             let id = match stored {
                 Ok(id) => id,
+                // A storage failure rolls the whole batch back (the transaction is dropped).
+                Err(failed @ (Error::Storage(_) | Error::Io(_) | Error::Busy(_))) => {
+                    return Err(failed);
+                }
                 Err(refused) => {
                     // insert_tree checks before it writes, so the prefix is all the tx holds.
                     tx.commit()?;

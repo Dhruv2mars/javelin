@@ -47,7 +47,7 @@ for (const [f, wf] of Object.entries(wfs)) {
     } else { problems.push(`${where}: budget ${expr} is neither a number nor a resolvable expression`); continue; }
     if (!budgets.length) problems.push(`${where}: no budget values found for ${expr}`);
     for (const b of budgets) {
-      if (typeof b !== "number" || !(b > 0)) problems.push(`${where}: budget ${b} is not a number of seconds`);
+      if (!Number.isInteger(b) || !((b as number) > 0)) problems.push(`${where}: budget ${b} is not a whole number of seconds`);
       else if (b > job["timeout-minutes"] * 60) problems.push(`${where}: budget ${b}s exceeds timeout-minutes ${job["timeout-minutes"]}`);
     }
   }

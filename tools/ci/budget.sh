@@ -7,6 +7,7 @@
 # held to the budget again.
 set -euo pipefail
 budget=${1:?usage: budget.sh SECONDS}
+[[ $budget =~ ^[1-9][0-9]*$ ]] || { echo "::error title=Bad budget::budget must be whole seconds, got '$budget'"; exit 1; }
 : "${JOB_START:?the first step of the job must record JOB_START}"
 took=$(( $(date +%s) - JOB_START ))
 echo "job took ${took}s of its ${budget}s budget"

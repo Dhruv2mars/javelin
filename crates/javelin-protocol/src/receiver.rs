@@ -288,7 +288,9 @@ fn handle(
                     Kind::Checkpoint => return Err(checkpoint_unserved()),
                 });
             }
-            repo.put_objects_as(&batch, reader)?;
+            if !batch.is_empty() {
+                repo.put_objects_as(&batch, reader)?;
+            }
             if let Some(refused) = refused {
                 return Err(refused);
             }

@@ -109,6 +109,8 @@ if (import.meta.main) {
     const p: Plan = JSON.parse(readFileSync(need("--plan"), "utf8"));
     const s = p.shards[Number(need("--shard"))];
     const ran = junitTests(readFileSync(need("--junit"), "utf8"));
+    const notRun = ran.filter((r) => !r.ok).map((r) => r.id);
+    if (notRun.length) die(`not passed (failed or skipped): ${notRun.slice(0, 5).join(", ")}`);
     const ranIds = new Set(ran.map((r) => r.id));
     const missing = s.tests.filter((t) => !ranIds.has(t));
     const extra = [...ranIds].filter((t) => !s.tests.includes(t));
