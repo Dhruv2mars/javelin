@@ -117,7 +117,7 @@ if (import.meta.main) {
     const bi = args.indexOf("--base");
     const base = bi >= 0 ? args[bi + 1] : "origin/main";
     // Development tooling only; Javelin itself never invokes Git (AGENTS.md).
-    const diff = spawnSync("git", ["diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" });
+    const diff = spawnSync("git", ["diff", "--name-only", "--no-renames", `${base}...HEAD`], { encoding: "utf8" });
     if (diff.status !== 0) throw new Error(diff.stderr);
     files = diff.stdout.split("\n").filter(Boolean);
   }

@@ -84,7 +84,19 @@ branch changed plus every crate that depends on them (`tools/ci/affected.ts`), a
 typecheck of a touched TypeScript app. Warm: 0.7 s; after a CLI edit 1.5 s.
 
 `affected.ts` treats build configuration, `.github/`, `tools/ci/` and any path it does
-not know as "everything", and docs as nothing.
+not know as "everything", and docs as nothing. It reads the diff with `--no-renames`, so a
+move counts its source path too.
+
+### Hide-a-change proof
+
+Selection may narrow local feedback only, so it was tested against a change built to slip
+past it: commit `5a42327` (branch `ci/sub-1min-proof`) changed only
+`tools/acceptance/daily-workflow.sh` (approve `--revision 2` became `--revision 1`). The selector
+then in use returned no crates and only the `tools` lane, and the pre-push hook passed. The
+full CI run (47625395351) failed `javelin-cli::daily_workflow
+the_shell_version_runs_the_same_loop_against_a_node` on Linux and macOS: `daily_workflow.rs`
+runs that script. The selector now maps files tests read at run time to the crates and lanes
+that read them (`READ_BY`), and `affected.test.ts` pins this case. Reported runs never select.
 
 ## TypeScript
 
