@@ -123,6 +123,18 @@ jobs:
           retention-days: 1
           compression-level: 0
           if-no-files-found: error
+      # The forge needs two binaries, not the whole archive (740 MB; its download took 26-48 s).
+      - name: The CLI and node for the forge
+        if: inputs.forge
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: forge-bins-${{ runner.os }}
+          path: |
+            target/debug/javelin${{ env.EXE }}
+            target/debug/javelin-node${{ env.EXE }}
+            ci-bin/git-shim
+          retention-days: 1
+          if-no-files-found: error
       - name: Budget
         run: tools/ci/budget.sh ${{ fromJSON(inputs.budgets).build }}
 
@@ -368,14 +380,14 @@ jobs:
           bun-version: 1.4.4
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: tests-Linux
-          path: ${{ runner.temp }}/tests
-      - name: Unpack the prebuilt CLI and node
+          name: forge-bins-${{ runner.os }}
+          path: ${{ runner.temp }}/forge
+      - name: The prebuilt CLI and node (artifacts drop the executable bit)
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          tar --zstd -xf "$RUNNER_TEMP/tests/tests.tar.zst" -C "$RUNNER_TEMP/bin" --wildcards --no-anchored 'target/debug/javelin' 'target/debug/javelin-node'
+          mv "$RUNNER_TEMP/forge/target" "$RUNNER_TEMP/bin/target" && mv "$RUNNER_TEMP/forge/ci-bin" "$RUNNER_TEMP/ci-bin"
+          chmod +x "$RUNNER_TEMP/bin/target/debug/"* "$RUNNER_TEMP/ci-bin/git-shim/git"
           ls -la "$RUNNER_TEMP/bin/target/debug"
-          cp -r "$RUNNER_TEMP/tests/ci-bin" "$RUNNER_TEMP/ci-bin" && chmod +x "$RUNNER_TEMP/ci-bin/git-shim/git"
       - name: Bun install cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
