@@ -33,6 +33,14 @@ export const LANES: [RegExp, string][] = [
   [/^tools\/workspace-probe\//, "gate2"],
   [/^tools\/(acceptance|ci-validate|ci-audit|layer-bench|storage-bench|release)\//, "tools"],
 ];
+/**
+ * Files a test reads at run time from outside its own crate, with what runs them. Found by
+ * the hide-a-change proof (docs/ci.md): a broken `tools/acceptance/daily-workflow.sh` selected
+ * nothing, yet `daily_workflow.rs` runs it, and the Cloudflare job runs `tools/acceptance`.
+ */
+export const READ_BY: [RegExp, string[], string[]][] = [
+  [/^tools\/acceptance\//, ["javelin-cli"], ["node-cloudflare"]],
+];
 /** Paths no build, test or check reads. */
 export const INERT = [/\.md$/, /^docs\//, /^LICENSE$/, /^\.(claude|codex|agents|entire|buildkite)\//, /^\.gitignore$/];
 
@@ -47,6 +55,11 @@ export function affected(files: string[], graph: Graph): Affected {
       reasons.push(`${f}: affects every build`);
       continue;
     }
+    for (const [r, pkgs, lanesRead] of READ_BY)
+      if (r.test(f)) {
+        for (const p of pkgs) touched.add(p);
+        for (const l of lanesRead) lanes.add(l);
+      }
     const lane = LANES.find(([r]) => r.test(f));
     if (lane) {
       lanes.add(lane[1]);

@@ -27,6 +27,12 @@ test("build configuration and unknown paths select everything", () => {
   }
 });
 
+test("a file a test reads at run time selects that test's crate (the hide-a-change proof)", () => {
+  const r = affected(["tools/acceptance/daily-workflow.sh"], graph);
+  expect(r.packages).toContain("javelin-cli");
+  expect(r.lanes).toContain("node-cloudflare");
+});
+
 test("docs select nothing; TypeScript apps select only their lane", () => {
   expect(affected(["docs/ci.md", "TASKS.md"], graph)).toEqual({ all: false, reasons: [], packages: [], lanes: [] });
   expect(affected(["apps/forge/src/app.ts"], graph)).toEqual({ all: false, reasons: [], packages: [], lanes: ["forge"] });
