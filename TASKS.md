@@ -218,6 +218,30 @@ every push (`.buildkite/pipeline.yml`).
   page-cache memory with a mismatched `-wal`), libsqlite3-sys 0.38.2 via rusqlite 0.40.2.
   Fix: a rusqlite that takes libsqlite3-sys >= 0.39. Found 2026-11-22.
 
+## CI under one minute (ci/sub-1min, 2026-12-06)
+
+One trail. Target: every required check's result under 1 minute at p95 from push; slowest job
+under 35 s; never by checking less (no retries, skips, continue-on-error or wider timeouts).
+Baseline (150 runs, 2026-10-21..11-28, `tools/ci-audit/audit.ts`): CI p50 22.5m / p95 29.1m,
+Gate 2 26.2m / 29.4m, Native packaging 29.2m / 38.6m. Numbers and budgets: `docs/ci.md`.
+
+- [x] Re-audit with the jobs API (`tools/ci-audit/audit.ts`).
+- [ ] Measure on Windows: cargo test serial vs parallel binaries vs nextest; Defender off; Dev Drive.
+- [ ] Find and fix the slow Windows tests at the root (process.rs, fetch.rs, receiver.rs, ...).
+- [ ] Fix capture_upload's Windows flake; drop `continue-on-error` so Windows gates.
+- [ ] Fix Native packaging on main (source copy lacks `crates/javelin-node-cloudflare`).
+- [ ] Fix `cargo deny` on main (RUSTSEC-2026-0459) so it can gate.
+- [ ] Gate 2 and Native packaging run inside `CI` (pre-merge), reusing prebuilt binaries.
+- [ ] Caching: rust-cache vs sccache measured; toolchain cache; bun install cache; blobless clone.
+- [ ] Build once per OS (nextest archive), shard tests by recorded timings; shard-coverage proof.
+- [ ] Fold small checks into one job that lists every failure.
+- [ ] Diff-based selection for per-push runs; full run before merge; hide-a-change proof.
+- [ ] TS: typecheck, oxlint, fmt, bun test where measured faster.
+- [ ] hk hooks: pre-commit (fmt + lint staged), pre-push (CI check on changed crates), < 9 s.
+- [ ] Budgets per job: tight timeout-minutes plus a duration check; documented.
+- [ ] AGENTS.md: delete change-detector tests rule; two-week failure log.
+- [ ] Sol review of the diff; final before/after numbers from real runs.
+
 ## Merge rule for flaky tests (2026-10-28)
 
 A trail may merge when its `github-actions` check is green and every local macOS failure also

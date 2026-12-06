@@ -1,0 +1,22 @@
+# cargo-nextest settings for CI (docs/ci.md). Every test still runs; retries stay at 0.
+[store]
+dir = "target/nextest"
+
+[profile.default]
+retries = 0
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s" }
+
+[profile.ci]
+retries = 0
+fail-fast = false
+failure-output = "immediate-final"
+status-level = "fail"
+final-status-level = "slow"
+slow-timeout = { period = "30s" }
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
