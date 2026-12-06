@@ -47,7 +47,8 @@ webauthn-authenticator-rs = { version = "=0.6.1-dev", default-features = false, 
 webauthn-rs = { version = "=0.6.1-dev", default-features = false, features = ["danger-allow-state-serialisation"] }
 
 # Dependencies (SHA-256, SQLite, crypto) run optimized in dev and test builds: hashing a 32 MiB
-# blob unoptimized dominates the test suite. Workspace crates stay at opt-level 0 so they
-# rebuild fast; Cargo caches the optimized dependencies.
+# blob unoptimized dominated the test suite (native_object_alloc 17 s -> 4 s). Level 1 gives the
+# same test time as 3 at a quarter less cold build time. Workspace crates stay at 0 so they
+# rebuild fast (level 1 there tripled their rebuild for a 2x test gain); dependencies are cached.
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 1
