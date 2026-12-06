@@ -52,9 +52,10 @@ jobs:
             sudo mkfs.$fs -q "$RUNNER_TEMP/$fs.img" > /dev/null
             sudo mkdir -p /mnt/$fs && sudo mount -o loop "$RUNNER_TEMP/$fs.img" /mnt/$fs
             sudo chown "$(id -u):$(id -g)" /mnt/$fs
-            extra=$([[ $fs == btrfs ]] && echo --btrfs || true)
+            extra=()
+            if [[ $fs == btrfs ]]; then extra=(--btrfs); fi
             # Runs unprivileged: only image setup above used sudo.
-            $bench --dir /mnt/$fs/bench --label "$fs (loop image)" $extra | tail -n +3 | tee -a "$GITHUB_STEP_SUMMARY"
+            $bench --dir /mnt/$fs/bench --label "$fs (loop image)" "${extra[@]}" | tail -n +3 | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
       - name: macOS APFS

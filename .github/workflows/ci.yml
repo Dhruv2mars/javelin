@@ -83,7 +83,7 @@ jobs:
       run:
         shell: bash
     env:
-      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - name: Start the budget clock
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -103,7 +103,8 @@ jobs:
           bun-version: 1.4.4
       - name: Build and lint every test target (clippy -D warnings)
         run: |
-          export RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
+          RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
+          export RUSTC_WORKSPACE_WRAPPER
           export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
           cargo nextest archive --locked --workspace --all-targets --all-features --archive-file tests.tar.zst
           cargo nextest list --locked --workspace --all-targets --all-features --message-format json > tests.json
@@ -160,7 +161,7 @@ jobs:
       run:
         shell: bash
     env:
-      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - name: Start the budget clock
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -184,7 +185,7 @@ jobs:
         run: |
           shim="$GITHUB_WORKSPACE/ci-bin/git-shim"
           chmod +x "$shim/git$EXE" "ci-bin/probe$EXE" 2>/dev/null || true
-          PATH="$shim:$PATH" "ci-bin/probe$EXE" && exit 1 || test $? -eq 97
+          if PATH="$shim:$PATH" "ci-bin/probe$EXE"; then exit 1; else test $? -eq 97; fi
           rm "$shim/invoked"
           echo "GIT_SHIM=$shim" >> "$GITHUB_ENV"
       - name: Test shard ${{ matrix.shard }} with the git shim first on PATH
@@ -263,7 +264,7 @@ jobs:
       run:
         shell: bash
     env:
-      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - name: Start the budget clock
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"

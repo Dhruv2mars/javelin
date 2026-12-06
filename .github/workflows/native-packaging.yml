@@ -54,7 +54,8 @@ jobs:
           mkdir -p ci-logs
           # clippy-driver as the workspace wrapper lints the packager while its tests build
           # (-D warnings); the packager removes the wrapper before every CLI build it runs.
-          export RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
+          RUSTC_WORKSPACE_WRAPPER="$(rustup which clippy-driver)"
+          export RUSTC_WORKSPACE_WRAPPER
           export CLIPPY_ARGS="-D__CLIPPY_HACKERY__warnings__CLIPPY_HACKERY__"
           cargo test --locked --all-targets --manifest-path tools/native-packaging/Cargo.toml -- --nocapture 2>&1 | tee ci-logs/packager-test.log
       # The tests' CLI builds live in target/tmp and must stay clean builds: keep them out of the
@@ -195,7 +196,8 @@ jobs:
         working-directory: other/place
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           mkdir -p "$RUNNER_TEMP/elsewhere"
           $PACK build --source . --out "$RUNNER_TEMP/elsewhere/build" 2>&1 | tee "$RUNNER_TEMP/repro-build.log"
           cp "$RUNNER_TEMP/elsewhere/build/build-record.json" "$RUNNER_TEMP/repro-build-record.json"

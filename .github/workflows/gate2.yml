@@ -32,7 +32,7 @@ jobs:
       run:
         shell: bash
     env:
-      EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - name: Start the budget clock
         run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"

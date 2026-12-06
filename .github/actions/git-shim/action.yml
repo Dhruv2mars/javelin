@@ -15,6 +15,6 @@ runs:
         echo 'fn main() { std::process::exit(std::process::Command::new("git").status().ok().and_then(|s| s.code()).unwrap_or(1)) }' > "$probe/probe.rs"
         rustc -o "$shim/git$EXE" "$probe/shim.rs"
         rustc -o "$probe/probe$EXE" "$probe/probe.rs"
-        PATH="$shim:$PATH" "$probe/probe$EXE" && exit 1 || test $? -eq 97
+        if PATH="$shim:$PATH" "$probe/probe$EXE"; then exit 1; else test $? -eq 97; fi
         rm "$shim/invoked"
         echo "GIT_SHIM=$shim" >> "$GITHUB_ENV"
