@@ -719,8 +719,8 @@ impl Repository {
     /// `put_blob` and `put_tree_as` called one by one, in one durable transaction: a tree
     /// chunk may name objects earlier in the batch, and when one is refused the objects before
     /// it stay stored and its error is returned. An uploader with a principal is recorded as
-    /// uploading each stored object, so it may read them back. A storage failure (SQLite)
-    /// rolls the whole batch back; only a refusal keeps the prefix.
+    /// uploading each stored object, so it may read them back. A storage failure or a corrupt
+    /// stored object rolls the whole batch back; only a refused input keeps the prefix.
     pub fn put_objects_as(
         &mut self,
         objects: &[ReceivedObject<'_>],
@@ -737,15 +737,19 @@ impl Repository {
             };
             let id = match stored {
                 Ok(id) => id,
-                // A storage failure rolls the whole batch back (the transaction is dropped).
-                Err(failed @ (Error::Storage(_) | Error::Io(_) | Error::Busy(_))) => {
-                    return Err(failed);
-                }
-                Err(refused) => {
-                    // insert_tree checks before it writes, so the prefix is all the tx holds.
+                // A refused input keeps the objects before it: insert_tree checks before it
+                // writes, so the prefix is all the transaction holds.
+                Err(
+                    refused @ (Error::InvalidInput(_)
+                    | Error::MissingObject(_)
+                    | Error::WrongObjectKind(_)),
+                ) => {
                     tx.commit()?;
                     return Err(refused);
                 }
+                // Anything else (storage failure, corrupt stored object) rolls the whole batch
+                // back: the transaction is dropped.
+                Err(failed) => return Err(failed),
             };
             if let Some(principal) = uploader.principal() {
                 insert_upload(&tx, id, principal)?;
