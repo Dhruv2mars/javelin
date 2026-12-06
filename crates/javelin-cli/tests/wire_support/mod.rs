@@ -58,8 +58,9 @@ pub struct Deployment {
     pub node_url: String,
     /// What `seed` returned: Layers it wrote on the node, each with its head.
     pub heads: Vec<(String, ObjectId)>,
-    /// Extra environment for every CLI run, such as an upload budget (`Deployment::set_env`).
-    env: std::cell::RefCell<Vec<(String, String)>>,
+    /// Environment set (`Some`) or removed (`None`) for every CLI run, such as an upload
+    /// budget (`Deployment::set_env`, `Deployment::remove_env`).
+    env: std::cell::RefCell<Vec<(String, Option<String>)>>,
 }
 
 impl Deployment {
@@ -187,13 +188,30 @@ impl Deployment {
     pub fn set_env(&self, key: &str, value: &str) {
         let mut env = self.env.borrow_mut();
         env.retain(|(k, _)| k != key);
-        env.push((key.into(), value.into()));
+        env.push((key.into(), Some(value.into())));
+    }
+
+    /// Removes `key` from every later CLI run, so the CLI uses its default.
+    pub fn remove_env(&self, key: &str) {
+        let mut env = self.env.borrow_mut();
+        env.retain(|(k, _)| k != key);
+        env.push((key.into(), None));
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_javelin"));
+        for (key, value) in self.env.borrow().iter() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        command
     }
 
     /// Runs the CLI with this device's home and the control plane at `control_url`.
     pub fn javelin(&self, control_url: &str, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_javelin"))
-            .envs(self.env.borrow().iter().cloned())
+        self.command()
             .current_dir(self.temp.path())
             .env("JAVELIN_HOME", self.home())
             .env("JAVELIN_CONTROL_URL", control_url)
@@ -225,8 +243,7 @@ impl Deployment {
             &javelin::ObjectId::for_blob(token.as_bytes()).to_string()[..12]
         ));
         fs::create_dir_all(&home).unwrap();
-        Command::new(env!("CARGO_BIN_EXE_javelin"))
-            .envs(self.env.borrow().iter().cloned())
+        self.command()
             .current_dir(self.temp.path())
             .env("JAVELIN_HOME", home)
             .env("JAVELIN_CONTROL_URL", closed_url())

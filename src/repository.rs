@@ -505,12 +505,7 @@ impl Repository {
 
     /// Records that `principal` uploaded object `id`, so it may read it back.
     pub fn record_upload(&mut self, id: ObjectId, principal: &str) -> Result<()> {
-        self.conn
-            .prepare_cached(
-                "INSERT INTO uploads(id,principal) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-            )?
-            .execute(params![id.to_string(), principal])?;
-        Ok(())
+        insert_upload(&self.conn, id, principal)
     }
 
     /// Whether `reader`'s principal uploaded object `id`.
@@ -724,7 +719,8 @@ impl Repository {
     /// `put_blob` and `put_tree_as` called one by one, in one durable transaction: a tree
     /// chunk may name objects earlier in the batch, and when one is refused the objects before
     /// it stay stored and its error is returned. An uploader with a principal is recorded as
-    /// uploading each stored object, so it may read them back.
+    /// uploading each stored object, so it may read them back. A storage failure (SQLite)
+    /// rolls the whole batch back; only a refusal keeps the prefix.
     pub fn put_objects_as(
         &mut self,
         objects: &[ReceivedObject<'_>],
@@ -748,10 +744,7 @@ impl Repository {
                 }
             };
             if let Some(principal) = uploader.principal() {
-                tx.prepare_cached(
-                    "INSERT INTO uploads(id,principal) VALUES(?1,?2) ON CONFLICT DO NOTHING",
-                )?
-                .execute(params![id.to_string(), principal])?;
+                insert_upload(&tx, id, principal)?;
             }
             ids.push(id);
         }
@@ -836,6 +829,12 @@ pub enum ReceivedObject<'a> {
 }
 
 /// Stores one tree chunk inside `conn`'s open transaction (`Repository::put_tree_as`).
+fn insert_upload(conn: &Connection, id: ObjectId, principal: &str) -> Result<()> {
+    conn.prepare_cached("INSERT INTO uploads(id,principal) VALUES(?1,?2) ON CONFLICT DO NOTHING")?
+        .execute(params![id.to_string(), principal])?;
+    Ok(())
+}
+
 fn insert_tree(conn: &Connection, bytes: &[u8], uploader: Option<&Reader>) -> Result<ObjectId> {
     let chunk = tree::Chunk::decode(bytes)?;
     // A hidden entry names no object: its content is not part of the tree.

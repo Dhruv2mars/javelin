@@ -76,7 +76,6 @@ struct Owner {
 /// for completion; a loaded Windows runner took over 2 s for a first upload (TASKS.md). The
 /// budget itself is tested against a node that never answers, with the real 2 s.
 const COMPLETION_BUDGET_MS: &str = "60000";
-const PRODUCT_BUDGET_MS: &str = "2000";
 
 impl Owner {
     fn start(roles: &[(&str, Role)]) -> Self {
@@ -413,7 +412,7 @@ fn a_node_outage_queues_captures_and_they_replay() {
     );
 
     // A node that accepts connections and never answers holds a capture only for the upload
-    // budget (2 s); the upload queues. Then `javelin sync` replays the queue and uploads the
+    // budget (the CLI default, 2 s); the upload queues. Then `javelin sync` replays the queue and uploads the
     // Layer that never reached the node.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     set_node(
@@ -421,9 +420,7 @@ fn a_node_outage_queues_captures_and_they_replay() {
         &format!("http://{}", silent.local_addr().unwrap()),
     );
     fs::write(work.join("a.txt"), "5\n").unwrap();
-    owner
-        .deployment
-        .set_env("JAVELIN_UPLOAD_BUDGET_MS", PRODUCT_BUDGET_MS);
+    owner.deployment.remove_env("JAVELIN_UPLOAD_BUDGET_MS");
     let started = Instant::now();
     assert_eq!(checkpoint(laptop, &laptop_dir, "work")["status"], "queued");
     let waited = started.elapsed();

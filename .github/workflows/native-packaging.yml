@@ -42,7 +42,7 @@ jobs:
       matrix:
         include:
           - group: shared
-            args: --all-targets -- --skip repro_builds_two_directories_and_reports_honestly --skip build_works_when_paths_contain_spaces_and_quotes --skip build_refuses_sources_changed_during_cargo_and_removes_stale_record --skip upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
+            args: --all-targets -- --exact --skip repro_builds_two_directories_and_reports_honestly --skip build_works_when_paths_contain_spaces_and_quotes --skip build_refuses_sources_changed_during_cargo_and_removes_stale_record --skip upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
             names: ''
           - group: upgrade
             args: --test packaging -- --exact upgrade_and_rollback_are_side_by_side_installs_of_the_development_binary
@@ -71,6 +71,7 @@ jobs:
         with:
           components: clippy
           cache: packager
+          cold-cache-exemption: false
           workspaces: tools/native-packaging -> target
       - name: Lint and test the packager against the real CLI
         env:
@@ -133,6 +134,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           cache: packager
+          cold-cache-exemption: false
           workspaces: tools/native-packaging -> target
       - name: Record runner, compiler, and source time
         env:
@@ -212,6 +214,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           cache: packager
+          cold-cache-exemption: false
           workspaces: tools/native-packaging -> target
       - name: Two builds in two directories
         run: |
@@ -254,6 +257,7 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           cache: packager
+          cold-cache-exemption: false
           workspaces: tools/native-packaging -> target
       - name: Download the packaged artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

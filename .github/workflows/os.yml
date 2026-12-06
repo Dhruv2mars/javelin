@@ -93,6 +93,13 @@ jobs:
           echo 'fn main() { std::process::exit(std::process::Command::new("git").status().ok().and_then(|s| s.code()).unwrap_or(1)) }' > ci-bin/probe.rs
           rustc -O -o "ci-bin/git-shim/git$EXE" ci-bin/shim.rs
           rustc -O -o "ci-bin/probe$EXE" ci-bin/probe.rs
+      - name: Test CI workflow validator with the git shim first on PATH
+        working-directory: tools/ci-validate
+        run: |
+          shim="$(cd ../../ci-bin/git-shim && pwd)"
+          bun install --frozen-lockfile
+          PATH="$shim:$PATH" bun test
+          test ! -e "$shim/invoked"
       - name: Recorded test timings (refreshed by every main run)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -102,7 +109,9 @@ jobs:
       - name: Plan shards and prove they cover every test once
         run: |
           [[ -f test-timings.json ]] || cp ".github/test-timings/${{ runner.os }}.json" test-timings.json
-          bun tools/ci/shards.ts plan --list tests.json --timings test-timings.json --shards "$(bun -e 'console.log(JSON.parse(process.env.SHARDS).length)')" --out shards.json | tee -a "$GITHUB_STEP_SUMMARY"
+          # The test matrix must be exactly 0..n-1, or a planned shard would never run.
+          n=$(bun -e 'const s = JSON.parse(process.env.SHARDS); if (!s.every((v, i) => v === i)) throw new Error("shards must be 0..n-1: " + process.env.SHARDS); console.log(s.length)')
+          bun tools/ci/shards.ts plan --list tests.json --timings test-timings.json --shards "$n" --out shards.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tests-${{ runner.os }}

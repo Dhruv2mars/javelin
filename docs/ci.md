@@ -73,7 +73,8 @@ either or a budget exceeds its timeout; budgets given as inputs are resolved thr
 caller. Per-OS budgets are the `budgets` and `gate2` inputs in `ci.yml`. A job whose
 compiled-dependency cache missed (`RUST_CACHE_HIT=false`: Cargo.lock or toolchain changed)
 is held to its timeout only and warns; the next run, which restores what it saved, is held
-to the budget again.
+to the budget again. The native-package jobs get no such exemption: their time is clean CLI
+builds the dependency cache does not shorten.
 
 ## Local hooks
 

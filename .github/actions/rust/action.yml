@@ -16,6 +16,11 @@ inputs:
   workspaces:
     description: rust-cache workspaces.
     default: '. -> target'
+  cold-cache-exemption:
+    description: >
+      Hold the job only to its timeout when the dependency cache missed (tools/ci/budget.sh).
+      'false' for jobs whose time is a clean build that the cache does not shorten.
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -45,6 +50,6 @@ runs:
         workspaces: ${{ inputs.workspaces }}
     # tools/ci/budget.sh holds a job to its budget only when its dependency cache was exact.
     - name: Record whether the dependency cache was exact
-      if: inputs.cache != ''
+      if: inputs.cache != '' && inputs.cold-cache-exemption == 'true'
       shell: bash
       run: echo "RUST_CACHE_HIT=${{ steps.deps.outputs.cache-hit || 'false' }}" >> "$GITHUB_ENV"
