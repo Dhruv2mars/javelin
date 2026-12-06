@@ -253,11 +253,15 @@ impl Repository {
                 Prepared::Replay(receipt) => return Ok(receipt),
                 Prepared::Advance(plan) => plan,
             };
+            // rusqlite 0.41 installs a progress handler only through `&mut Connection`, so it
+            // goes on before the transaction and counts only once `start` marks it active.
+            #[cfg(test)]
+            lock_probe::install(&mut self.conn)?;
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
             #[cfg(test)]
-            lock_probe::start(&tx)?;
+            lock_probe::start();
             if operation_exists_in(&tx, operation)?
                 || tx
                     .prepare("SELECT 1 FROM attempts WHERE id=?1")?
@@ -356,7 +360,7 @@ impl Repository {
             tx.commit()?;
             failpoint("publish_after_commit");
             #[cfg(test)]
-            lock_probe::finish(&self.conn)?;
+            lock_probe::finish(&mut self.conn)?;
             #[cfg(test)]
             crate::repository::test_boundary("publish_after_commit");
             return Ok(receipt);
@@ -885,8 +889,8 @@ pub(crate) mod lock_probe {
         pub(crate) static LAST: Cell<Option<(Duration, u64)>> = const { Cell::new(None) };
     }
 
-    pub(crate) fn start(conn: &Connection) -> crate::Result<()> {
-        ACTIVE.set(Some((Instant::now(), 0)));
+    /// Counts SQLite VM instructions while a measurement is active.
+    pub(crate) fn install(conn: &mut Connection) -> crate::Result<()> {
         conn.progress_handler(
             1,
             Some(|| {
@@ -897,7 +901,12 @@ pub(crate) mod lock_probe {
         Ok(())
     }
 
-    pub(crate) fn finish(conn: &Connection) -> crate::Result<()> {
+    /// Starts measuring: called once the write transaction holds its lock.
+    pub(crate) fn start() {
+        ACTIVE.set(Some((Instant::now(), 0)));
+    }
+
+    pub(crate) fn finish(conn: &mut Connection) -> crate::Result<()> {
         conn.progress_handler(0, None::<fn() -> bool>)?;
         if let Some((start, ops)) = ACTIVE.take() {
             LAST.set(Some((start.elapsed(), ops)));
