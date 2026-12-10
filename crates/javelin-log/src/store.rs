@@ -840,7 +840,9 @@ pub struct Records<'a> {
 }
 
 impl Records<'_> {
-    fn advance(&mut self) -> Result<(Position, Record)> {
+    /// Moves to the next record frame, checked: whole, checksummed, a record, at the next
+    /// position. Chunk frames are skipped unread. The frame's bytes are then [`Self::frame`].
+    fn advance(&mut self) -> Result<Head> {
         loop {
             let cursor = match &mut self.cursor {
                 Some(cursor) => cursor,
@@ -861,10 +863,8 @@ impl Records<'_> {
                             head.position, self.next
                         )));
                     }
-                    let record =
-                        format::decode_payload(head.kind, format::payload(cursor.frame()))?;
                     self.next = self.next.next();
-                    return Ok((head.position, record));
+                    return Ok(head);
                 }
                 Step::Bad { offset, why } => {
                     return Err(Error::Corrupt(format!(
@@ -876,43 +876,19 @@ impl Records<'_> {
         }
     }
 
+    /// The bytes of the frame the last `advance` returned.
+    fn frame(&self) -> &[u8] {
+        self.cursor.as_ref().map_or(&[], Cursor::frame)
+    }
+
     /// Like iteration, but hands out each record's raw frame instead of decoding it.
     pub(crate) fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<Option<(Position, usize)>> {
         if self.next > self.last {
             return Ok(None);
         }
-        loop {
-            let cursor = match &mut self.cursor {
-                Some(cursor) => cursor,
-                None => {
-                    let (i, offset) = self.store.locate(self.next)?;
-                    let end = self.store.end_of(i)?;
-                    let file = self.store.file(i)?;
-                    self.cursor.insert(Cursor::new(file, offset, end))
-                }
-            };
-            match cursor.step(true)? {
-                Step::End => self.cursor = None,
-                Step::Frame { loaded: false, .. } => {}
-                Step::Frame { offset, head, .. } => {
-                    if head.position != self.next || !head.kind.is_record() {
-                        return Err(Error::Corrupt(format!(
-                            "byte {offset} holds position {} where {} belongs",
-                            head.position, self.next
-                        )));
-                    }
-                    out.extend_from_slice(cursor.frame());
-                    self.next = self.next.next();
-                    return Ok(Some((head.position, head.frame_len())));
-                }
-                Step::Bad { offset, why } => {
-                    return Err(Error::Corrupt(format!(
-                        "{why} at byte {offset} before position {}",
-                        self.next
-                    )));
-                }
-            }
-        }
+        let head = self.advance()?;
+        out.extend_from_slice(self.frame());
+        Ok(Some((head.position, head.frame_len())))
     }
 
     /// The position the next item will have.
@@ -928,8 +904,14 @@ impl Iterator for Records<'_> {
         if self.next > self.last {
             return None;
         }
-        let item = self.advance();
+        let item = self.advance().and_then(|head| {
+            Ok((
+                head.position,
+                format::decode_payload(head.kind, format::payload(self.frame()))?,
+            ))
+        });
         if item.is_err() {
+            // Damage ends the walk: nothing after it is handed out.
             self.next = Position(u64::MAX);
         }
         Some(item)
