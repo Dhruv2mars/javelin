@@ -154,7 +154,12 @@ fn build_lookup_list_and_walk() {
     let Some(Entry::Folder(src)) = tree.lookup(root, &path("src")).unwrap() else {
         panic!("src is a folder");
     };
-    let names: Vec<String> = tree.list(src).unwrap().into_iter().map(|(n, _)| n).collect();
+    let names: Vec<String> = tree
+        .list(src)
+        .unwrap()
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     assert_eq!(names, ["a", "a-b.rs", "main.rs"]);
     // Walk goes folder by folder: a/x.rs before a-b.rs.
     let mut walked = Vec::new();
@@ -165,10 +170,22 @@ fn build_lookup_list_and_walk() {
     .unwrap();
     assert_eq!(
         walked,
-        ["README.md", "bin/run", "src/a/x.rs", "src/a-b.rs", "src/main.rs"]
+        [
+            "README.md",
+            "bin/run",
+            "src/a/x.rs",
+            "src/a-b.rs",
+            "src/main.rs"
+        ]
     );
-    assert!(tree.build([(path("a"), file(1)), (path("a/b"), file(2))]).is_err());
-    assert!(tree.build([(path("a"), file(1)), (path("a"), file(2))]).is_err());
+    assert!(
+        tree.build([(path("a"), file(1)), (path("a/b"), file(2))])
+            .is_err()
+    );
+    assert!(
+        tree.build([(path("a"), file(1)), (path("a"), file(2))])
+            .is_err()
+    );
 }
 
 #[test]
@@ -272,13 +289,21 @@ fn one_change_in_a_100k_entry_folder_rewrites_only_its_ancestors() {
         store.reset_counts();
         let next = tree.apply(root, &changes).unwrap();
         // An edit rewrites one node per level; an insert or delete may re-cut a neighbour.
-        let bound = if what == "edit" { levels } else { 2 * levels + 1 };
+        let bound = if what == "edit" {
+            levels
+        } else {
+            2 * levels + 1
+        };
         assert!(
             store.writes() <= bound,
             "{what}: {} nodes written, {levels} levels",
             store.writes()
         );
-        assert!(store.reads() <= 2 * levels + 2, "{what}: {} reads", store.reads());
+        assert!(
+            store.reads() <= 2 * levels + 2,
+            "{what}: {} reads",
+            store.reads()
+        );
         assert_ne!(next, root);
     }
 }
@@ -317,7 +342,11 @@ fn diff_reads_only_the_subtrees_that_differ() {
     assert_eq!(diff, changes);
     // Each changed entry costs at most one path of nodes on each side.
     let bound = 2 * levels * changes.len() as u64;
-    assert!(store.reads() <= bound, "{} reads, bound {bound}", store.reads());
+    assert!(
+        store.reads() <= bound,
+        "{} reads, bound {bound}",
+        store.reads()
+    );
     store.reset_counts();
     assert!(tree.diff(root, root).unwrap().is_empty());
     assert_eq!(store.reads(), 0);
@@ -361,7 +390,10 @@ fn every_read_is_verified_against_its_id() {
         Err(Error::Corrupt(_))
     ));
     assert!(matches!(tree.files(root), Err(Error::Corrupt(_))));
-    assert!(matches!(tree.diff(empty_root(), root), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        tree.diff(empty_root(), root),
+        Err(Error::Corrupt(_))
+    ));
     let missing = MemoryStore::new();
     assert!(matches!(
         Tree::new(&missing).files(root),
@@ -373,7 +405,10 @@ fn every_read_is_verified_against_its_id() {
     let bytes = fake.encode();
     let id = NodeId::of(&bytes);
     store.put(&id, &bytes).unwrap();
-    assert!(matches!(Tree::new(&store).files(id), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        Tree::new(&store).files(id),
+        Err(Error::Corrupt(_))
+    ));
 }
 
 /// The bytes of a root node holding one subfolder entry `x` pointing at `target`.
@@ -485,7 +520,10 @@ fn change_lists_are_sorted_unique_and_never_put_a_file_and_folder_at_one_path() 
     // Swap the first two entries' order by re-encoding them reversed.
     let reversed = ChangeList::from_sorted(vec![delete("b"), delete("c")]).unwrap();
     let mut bytes = reversed.encode();
-    let (one, two) = (bytes.iter().position(|&b| b == b'b').unwrap(), bytes.len() - 2);
+    let (one, two) = (
+        bytes.iter().position(|&b| b == b'b').unwrap(),
+        bytes.len() - 2,
+    );
     bytes.swap(one, two);
     assert!(ChangeList::decode(&bytes).is_err());
 
@@ -525,5 +563,8 @@ fn the_publish_change_list_uses_the_reference_state_of_section_9() {
         .build([(path("x"), content(2)), (path("new"), content(9))])
         .unwrap();
     assert!(tree.change_list(v2, 2, &own, back).unwrap().is_empty());
-    assert!(tree.reference(v1, 1, &[(2, &own_v2), (2, &own_v2)]).is_err());
+    assert!(
+        tree.reference(v1, 1, &[(2, &own_v2), (2, &own_v2)])
+            .is_err()
+    );
 }

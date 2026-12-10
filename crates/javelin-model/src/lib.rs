@@ -7,13 +7,35 @@
 //! - [`LayerId`], [`ActionId`], [`DeviceId`]: random 128-bit IDs the client generates.
 //! - [`Position`]: a record's place in a Layer's save log.
 //! - [`ErrorCode`]: the stable codes every command answers with (section 11).
+//! - [`Chunker`], [`ContentLayout`]: content-defined chunking of large files.
+//! - [`Tree`], [`NodeStore`], [`Node`]: prolly-tree folders named by [`NodeId`].
+//! - [`ChangeList`]: what a Publish sends and a version records (section 9).
+//! - [`VersionRecord`]: a version, its hash ([`VersionHash`]) and chain checks.
 
+mod change;
+mod chunk;
 mod code;
 mod id;
 mod path;
+mod tree;
+mod version;
+mod wire;
+
+pub use change::{Change, ChangeList};
+pub use chunk::{
+    AVG_CHUNK, CHUNK_THRESHOLD, ChunkEntry, ChunkList, ChunkRef, Chunked, Chunker, ContentLayout,
+    ContentVerifier, GEAR, GEAR_SEED, MAX_CHUNK, MIN_CHUNK,
+};
+pub use tree::{
+    Entry, FileState, MAX_LEVEL, MAX_NODE, MemoryStore, NODE_FORCE, NODE_TARGET, Node, NodeStore,
+    Tree, empty_root,
+};
+pub use version::{CheckStatus, MAX_PUBLISHER, NewVersion, Publisher, VersionRecord, verify_chain};
 
 pub use code::ErrorCode;
-pub use id::{ActionId, ContentId, DeviceId, LayerId, NodeId, Position, SessionRecordId, VersionHash};
+pub use id::{
+    ActionId, ContentId, DeviceId, LayerId, NodeId, Position, SessionRecordId, VersionHash,
+};
 pub use path::{MAX_DEPTH, MAX_PATH, Mode, RepoPath};
 
 pub type Result<T> = std::result::Result<T, Error>;

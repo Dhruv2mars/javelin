@@ -390,10 +390,12 @@ impl ContentVerifier {
             ContentLayout::Whole { .. } => None,
         };
         self.seen += 1;
-        if expected != Some(ChunkEntry {
-            id: found.id,
-            len: found.len,
-        }) {
+        if expected
+            != Some(ChunkEntry {
+                id: found.id,
+                len: found.len,
+            })
+        {
             self.error = Some(Error::Corrupt(format!(
                 "content {}: chunk {} at offset {} is {} ({} bytes), not the listed chunk",
                 self.expected.id(),

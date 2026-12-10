@@ -7,8 +7,8 @@ use std::collections::HashSet;
 
 use common::Rng;
 use javelin_model::{
-    AVG_CHUNK, CHUNK_THRESHOLD, ChunkEntry, ChunkList, ChunkRef, Chunker, ContentId,
-    ContentLayout, Error, GEAR, MAX_CHUNK, MIN_CHUNK,
+    AVG_CHUNK, CHUNK_THRESHOLD, ChunkEntry, ChunkList, ChunkRef, Chunker, ContentId, ContentLayout,
+    Error, GEAR, MAX_CHUNK, MIN_CHUNK,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -131,7 +131,10 @@ fn chunk_sizes_respect_the_minimum_and_the_maximum() {
     let random = Rng::new(5).bytes(32 * MIB);
     let list = chunks(&chunk(&random)).to_vec();
     let (last, rest) = list.split_last().unwrap();
-    assert!(rest.iter().all(|c| (MIN_CHUNK..=MAX_CHUNK).contains(&c.len)));
+    assert!(
+        rest.iter()
+            .all(|c| (MIN_CHUNK..=MAX_CHUNK).contains(&c.len))
+    );
     assert!(last.len >= 1 && last.len <= MAX_CHUNK);
     let mean = random.len() / list.len();
     assert!(
@@ -175,7 +178,10 @@ fn layouts_round_trip_and_only_canonical_bytes_decode() {
         assert!(ContentLayout::decode(&trailing).is_err());
         let encoded = layout.encode();
         for cut in 0..encoded.len() {
-            assert!(ContentLayout::decode(&encoded[..cut]).is_err(), "cut at {cut}");
+            assert!(
+                ContentLayout::decode(&encoded[..cut]).is_err(),
+                "cut at {cut}"
+            );
         }
     }
     // A whole layout over the threshold is not canonical.
@@ -193,7 +199,10 @@ fn chunk_lists_of_the_wrong_shape_are_refused() {
     let id = ContentId::of(b"x");
     let entry = |len| ChunkEntry { id, len };
     assert!(ChunkList::new(id, vec![]).is_err());
-    assert!(ChunkList::new(id, vec![entry(MAX_CHUNK)]).is_err(), "at the threshold");
+    assert!(
+        ChunkList::new(id, vec![entry(MAX_CHUNK)]).is_err(),
+        "at the threshold"
+    );
     assert!(ChunkList::new(id, vec![entry(MAX_CHUNK + 1), entry(1)]).is_err());
     assert!(ChunkList::new(id, vec![entry(MIN_CHUNK - 1), entry(MAX_CHUNK)]).is_err());
     assert!(ChunkList::new(id, vec![entry(MAX_CHUNK), entry(0)]).is_err());
@@ -240,7 +249,11 @@ fn the_verifier_accepts_only_the_bytes_and_chunks_stated() {
         len: first as u32,
     }];
     let mut at = first;
-    for len in [MAX_CHUNK as usize, MAX_CHUNK as usize, rest - 2 * MAX_CHUNK as usize] {
+    for len in [
+        MAX_CHUNK as usize,
+        MAX_CHUNK as usize,
+        rest - 2 * MAX_CHUNK as usize,
+    ] {
         other.push(ChunkEntry {
             id: ContentId::of(&bytes[at..at + len]),
             len: len as u32,
@@ -248,7 +261,10 @@ fn the_verifier_accepts_only_the_bytes_and_chunks_stated() {
         at += len;
     }
     let other = ContentLayout::Chunked(ChunkList::new(layout.id(), other).unwrap());
-    assert!(matches!(verify(&other, &bytes, MIB), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        verify(&other, &bytes, MIB),
+        Err(Error::Corrupt(_))
+    ));
 
     // Whole content.
     let small = &bytes[..5000];

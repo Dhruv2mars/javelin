@@ -308,7 +308,9 @@ impl MemoryStore {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, Arc<[u8]>>> {
         // A panic while holding the map cannot leave it half-written: inserts are atomic.
-        self.nodes.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.nodes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -444,7 +446,9 @@ impl<'s, S: NodeStore + ?Sized> Tree<'s, S> {
         let mut newer: Vec<_> = own.iter().filter(|(n, _)| *n > base_number).collect();
         newer.sort_by_key(|(n, _)| *n);
         if newer.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Error::Invalid("two own Publishes share a version number".into()));
+            return Err(Error::Invalid(
+                "two own Publishes share a version number".into(),
+            ));
         }
         let mut root = base_root;
         for (_, changes) in newer {
@@ -520,8 +524,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             Error::Corrupt(format!("item {} above level 0 is an entry", item.name))
         })?;
         let child = self.get(id)?;
-        if child.level + 1 != parent.level || child.items.is_empty() || child.last() != item.name
-        {
+        if child.level + 1 != parent.level || child.items.is_empty() || child.last() != item.name {
             return Err(Error::Corrupt(format!(
                 "tree node {id} does not match its parent"
             )));
@@ -916,11 +919,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             };
             if l != r {
                 let name = l.or(r).map(|i| i.name.clone()).unwrap_or_default();
-                out.push((
-                    name,
-                    l.and_then(Item::as_entry),
-                    r.and_then(Item::as_entry),
-                ));
+                out.push((name, l.and_then(Item::as_entry), r.and_then(Item::as_entry)));
             }
         }
         Ok(out)
