@@ -10,6 +10,10 @@ use crate::{
     store::seg_name,
 };
 
+fn set_uploaded(sim: &Sim, position: Position) -> Position {
+    crate::uploaded::set(&*sim.disk(), &dir(), position).unwrap()
+}
+
 fn reader(sim: &Sim) -> Result<LogReader> {
     LogReader::open_on(sim.disk(), &dir())
 }
@@ -125,6 +129,25 @@ fn a_steady_state_checkpoint_is_one_flush_and_an_open_none() {
         checkpoint(&mut log).unwrap();
         assert_eq!(sim.flushes(), before + 1, "a checkpoint is one flush");
     }
+}
+
+#[test]
+fn reclaim_never_drops_bytes_only_the_unflushed_tail_supersedes() {
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, small());
+    save(&mut log, "a", &bytes(1, 300)).unwrap();
+    for i in 0..10 {
+        save(&mut log, &format!("f{i}"), &bytes(10 + i, 300)).unwrap();
+    }
+    checkpoint(&mut log).unwrap();
+    set_uploaded(&sim, log.saved());
+    // a's new content is saved, not yet checkpointed, in a segment reclaim leaves alone.
+    save(&mut log, "a", &bytes(2, 300)).unwrap();
+    log.reclaim(&[]).unwrap();
+    drop(log);
+    sim.restart_after_power_loss(Loss::Drop);
+    let (mut log, _) = open(&sim, small());
+    rebuildable(&mut log);
 }
 
 #[test]

@@ -180,9 +180,14 @@ impl Log {
             report.bytes_after = report.bytes_before;
             return Ok(report);
         }
+        // A payload counts as superseded by later records, which power loss could still take
+        // from the open segment: they are flushed before anything they supersede is dropped.
+        // Sealing the open segment flushes it; otherwise one flush of the tail does.
         let last = self.store().segs.len() - 1;
         if targets.contains(&last) && matches!(self.store().segs[last].state, SegState::Open(_)) {
             self.roll_over()?;
+        } else {
+            self.flush_tail()?;
         }
 
         let intent = dir.join(INTENT_NAME);

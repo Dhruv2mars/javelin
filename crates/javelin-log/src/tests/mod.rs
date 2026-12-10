@@ -119,6 +119,28 @@ pub(crate) fn same(a: &Record, b: &Record) -> bool {
     }
 }
 
+/// Asserts the Layer can be rebuilt offline from this log: every path's current content is
+/// here, unless it was saved as held elsewhere.
+pub(crate) fn rebuildable(log: &mut Log) {
+    let state = log.state().unwrap();
+    for (path, state) in &state.paths {
+        if let crate::PathState::Saved { saved_at, .. } = state {
+            let record = log.record(*saved_at).unwrap();
+            if matches!(record.save().map(|save| &save.body), Some(Body::Elsewhere)) {
+                continue;
+            }
+            assert!(
+                matches!(
+                    log.read_content(*saved_at),
+                    Ok(crate::ContentRead::Bytes(_))
+                ),
+                "{path} at {saved_at}: {:?}",
+                log.read_content(*saved_at)
+            );
+        }
+    }
+}
+
 pub(crate) fn exists(sim: &Sim, file: &Path) -> bool {
     sim.read_file(file).is_some()
 }
