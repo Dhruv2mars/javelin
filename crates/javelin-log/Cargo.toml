@@ -6,6 +6,9 @@ publish = false
 description = "The local save log of one Layer: segments, checksummed record frames, torn-tail cut, checkpoints and reclaim."
 
 [dependencies]
+# Every byte the log writes is checksummed with CRC32C (node draft section 10). This crate uses
+# the CPU's CRC32C instruction where there is one, so checksums cost far less than the disk.
+crc32c = "0.6.9"
 javelin-model = { path = "../javelin-model" }
 javelin-os = { path = "../javelin-os" }
 thiserror = "2.0.21"
