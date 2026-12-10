@@ -79,6 +79,7 @@ impl Reader {
         let store = CursorStore::open(state)?;
         let markers = state.join("markers");
         std::fs::create_dir_all(&markers)?;
+        remove_old_markers(&markers);
         Ok(Self {
             state: state.to_path_buf(),
             watch_markers: canonical(&markers)?,
@@ -370,6 +371,24 @@ impl Reader {
                 cursor.boot = uncommitted.boot.clone();
             }
         })
+    }
+}
+
+/// A marker lives for one read, well under a minute. One older than that was left by a
+/// reader that was killed; removing it is housekeeping only.
+fn remove_old_markers(markers: &Path) {
+    let Ok(entries) = std::fs::read_dir(markers) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| now.duration_since(at).unwrap_or_default() > Duration::from_secs(60));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -727,14 +746,14 @@ mod tests {
     #[test]
     fn write_then_read_a_thousand_times_misses_nothing() {
         let fx = Fixture::new();
-        let threads: Vec<_> = (0..8)
+        let threads: Vec<_> = (0..10)
             .map(|t| {
                 let (entry, mut source) = fx.layer(&format!("l{t}"), Start::Now);
                 std::thread::spawn(move || {
                     // Another thread's read may have routed this write to this Layer's
                     // pending file first; that is the Layer being durably marked dirty.
                     let (mut misses, mut unclean, mut offset) = (Vec::new(), Vec::new(), 0);
-                    for i in 0..125 {
+                    for i in 0..100 {
                         let path = entry.folder.join(format!("w{i}"));
                         fs::write(&path, b"x").unwrap();
                         let read = source.read(BUDGET).unwrap();

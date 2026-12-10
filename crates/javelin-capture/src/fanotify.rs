@@ -509,6 +509,7 @@ mod linux {
                             generations,
                             config,
                             status,
+                            last_beat: Instant::now(),
                         };
                         if let Err(error) = reader.run() {
                             reader.lock_status().error = Some(error.to_string());
@@ -575,6 +576,7 @@ mod linux {
         generations: GenerationFile,
         config: WatcherConfig,
         status: Arc<Mutex<WatcherStatus>>,
+        last_beat: Instant,
     }
 
     impl Reader {
@@ -582,14 +584,23 @@ mod linux {
             self.status.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// Touches the heartbeat when due, so it stays fresh through a long flood of events
+        /// as well as while idle.
+        fn beat(&mut self) -> io::Result<()> {
+            if self.last_beat.elapsed() >= self.config.heartbeat_every {
+                touch_heartbeat(&self.config.state)?;
+                self.last_beat = Instant::now();
+            }
+            Ok(())
+        }
+
         fn run(&mut self) -> io::Result<()> {
             let mut buffer = vec![0u8; self.config.read_buffer.max(4096)];
-            let mut last_beat = Instant::now();
             loop {
                 let wait = self
                     .config
                     .heartbeat_every
-                    .saturating_sub(last_beat.elapsed());
+                    .saturating_sub(self.last_beat.elapsed());
                 let mut fds = [
                     libc::pollfd {
                         fd: self.mark.as_raw_fd(),
@@ -626,10 +637,7 @@ mod linux {
                 if self.take_commands() {
                     return Ok(());
                 }
-                if last_beat.elapsed() >= self.config.heartbeat_every {
-                    touch_heartbeat(&self.config.state)?;
-                    last_beat = Instant::now();
-                }
+                self.beat()?;
                 let stats = self.router.stats();
                 let generation = self.router.generation();
                 let mut status = self.lock_status();
@@ -696,6 +704,7 @@ mod linux {
                 let batch =
                     self.router
                         .route(&events, self.resolver.as_mut(), &mut self.generations)?;
+                self.beat()?;
                 for (file, records) in batch.appends {
                     match pending::append(&file, &records) {
                         Ok(()) => self.lock_status().appends += 1,
