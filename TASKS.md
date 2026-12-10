@@ -324,6 +324,8 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-06 | packaging.rs `package_rejects_sources_that_differ_from_what_was_built` | change detector | its source copy omitted `.cargo/config.toml`, a build input since the node-core split |
 | 2026-12-06 | Gate 2 `process/no-javelin-process-between-commands` (Windows reference) | change detector | counted any bun.exe; the reference model now runs under its own image name |
 | 2026-12-06 | packaging smoke (main) | caught regression | the packager did not copy `crates/javelin-node-cloudflare`, a new workspace member |
+| 2026-12-10 | Native packages (packager tests, reproducible build; all OSes, feat/vcs-core) | caught regression | the packager's source list lacked the six new local-core crates, so the copied tree named workspace members it did not hold; `source_files` and both test copies now list them |
+| 2026-12-10 | Checks: cargo deny (feat/vcs-core) | caught regression | three new advisories on serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) and yanked serde 1.0.229, published after main's last run; Cargo.lock moves to serde_json 1.0.157 and serde 1.0.230 |
 
 ## Merge rule for flaky tests (2026-10-28)
 
