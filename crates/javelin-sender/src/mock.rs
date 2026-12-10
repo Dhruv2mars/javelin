@@ -71,8 +71,10 @@ pub struct Faults {
     pub refuse: Option<String>,
     /// Every call takes this long first.
     pub delay_ms: u64,
-    /// The next this-many batch or Publish calls are applied, then answered as offline.
+    /// The next this-many batches are applied, then answered as offline.
     pub lose_acks: u32,
+    /// The same for Publishes.
+    pub lose_publish_acks: u32,
     pub hold: Option<Hold>,
     /// Publishes are kept undecided (`InFlight`) while set.
     pub hold_publishes: bool,
@@ -323,10 +325,18 @@ impl MockNode {
         let (result, lost) = self
             .state(|state| {
                 let result = apply(state);
-                let lost = kind.is_some() && result.is_ok() && state.faults.lose_acks > 0;
-                if lost {
-                    state.faults.lose_acks -= 1;
-                }
+                let counter = match kind {
+                    Some(CallKind::Batch) => Some(&mut state.faults.lose_acks),
+                    Some(CallKind::Publish) => Some(&mut state.faults.lose_publish_acks),
+                    None => None,
+                };
+                let lost = match counter {
+                    Some(left) if result.is_ok() && *left > 0 => {
+                        *left -= 1;
+                        true
+                    }
+                    _ => false,
+                };
                 ((result, lost), true)
             })
             .map_err(storage)?;
