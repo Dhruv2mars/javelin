@@ -106,7 +106,7 @@ impl ChangeList {
 
     /// The body inside a version record: a u32 count, then per change a u16 path length, the
     /// path, and a kind byte: 0 deletes, a [`Mode`] byte sets the file, followed by its
-    /// content ID and its size as u64.
+    /// content ID.
     pub(crate) fn write_body(&self, w: &mut Writer) {
         // A u32 count bounds a list at 4G entries, far past any Publish.
         w.u32(self.0.len() as u32);
@@ -120,7 +120,6 @@ impl ChangeList {
                 Some(state) => {
                     w.u8(state.mode.as_byte());
                     w.bytes(state.content.as_bytes());
-                    w.u64(state.size);
                 }
             }
         }
@@ -128,11 +127,12 @@ impl ChangeList {
 
     pub(crate) fn read_body(r: &mut Reader<'_>) -> Result<Self> {
         let count = r.u32()? as usize;
-        // Every change takes at least 3 bytes; check before allocating for a claimed count.
+        // Every change takes at least 3 bytes. The vector grows as changes decode, so a claimed
+        // count never allocates more than the input justifies.
         if count > r.remaining() / 3 {
             return Err(r.bad("change count exceeds the bytes"));
         }
-        let mut changes = Vec::with_capacity(count);
+        let mut changes = Vec::new();
         for _ in 0..count {
             let len = r.u16()? as usize;
             let path = RepoPath::parse(r.str(len)?)?;
@@ -141,7 +141,6 @@ impl ChangeList {
                 kind => Some(FileState {
                     mode: Mode::from_byte(kind)?,
                     content: ContentId::from_bytes(r.array()?),
-                    size: r.u64()?,
                 }),
             };
             changes.push(Change { path, state });

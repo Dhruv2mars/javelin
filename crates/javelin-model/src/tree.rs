@@ -15,21 +15,18 @@
 //!
 //! Node bytes: the domain tag `javelin-node\0`, format 1, the level, then for each item a
 //! kind byte, a big-endian u16 name length, the name, and a payload. At level 0 the kinds are
-//! the [`Mode`] bytes 1 to 3 for a file (payload: content ID, then size as u64) and 4 for a
+//! the [`Mode`] bytes 1 to 3 for a file (payload: its content ID) and 4 for a
 //! folder (payload: its root node ID). Above level 0 every item has kind 0 and names its child
 //! node by that child's last name. Names are strictly ascending. The empty folder is the empty
 //! level-0 node; only a repo root can be empty, and it needs no stored node.
 //!
 //! This builds on the design of `src/tree.rs` (same cut rule and update algorithm), with the
-//! spec's file entries (content, mode, size) and no hidden items.
+//! spec's file entries (content and mode) and no hidden items.
 
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     ContentId, Error, MAX_PATH, Mode, NodeId, RepoPath, Result,
     change::{Change, ChangeList},
+    store::NodeStore,
     wire::{Reader, Writer},
 };
 
@@ -56,14 +54,15 @@ const CHILD: u8 = 0;
 const FOLDER: u8 = 4;
 /// Upper bound on one encoded node, enforced by the decoder: one item, with the longest name,
 /// may follow `NODE_FORCE` bytes.
-pub const MAX_NODE: usize = HEADER + NODE_FORCE + 3 + MAX_PATH + 40;
+pub const MAX_NODE: usize = HEADER + NODE_FORCE + 3 + MAX_PATH + 32;
 
-/// What a file path holds: its content, its mode and its size in bytes.
+/// What a file path holds: its content and its mode (vcs.md sections 2 and 9). Size is not
+/// part of the state: it follows from the content, so naming it here would let two records
+/// disagree about the same bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct FileState {
     pub content: ContentId,
     pub mode: Mode,
-    pub size: u64,
 }
 
 /// One folder entry: a file, or a subfolder by its root node.
@@ -116,11 +115,7 @@ impl Item {
     /// Encoded length. It depends on the name and the kind of entry only, never on a
     /// file's content, so a content edit never moves a boundary.
     fn len(&self) -> usize {
-        3 + self.name.len()
-            + match self.value {
-                Value::File(_) => 40,
-                Value::Child(_) | Value::Folder(_) => 32,
-            }
+        3 + self.name.len() + 32
     }
 }
 
@@ -175,10 +170,7 @@ impl Node {
             w.bytes(item.name.as_bytes());
             match item.value {
                 Value::Child(id) | Value::Folder(id) => w.bytes(id.as_bytes()),
-                Value::File(file) => {
-                    w.bytes(file.content.as_bytes());
-                    w.u64(file.size);
-                }
+                Value::File(file) => w.bytes(file.content.as_bytes()),
             }
         }
         w.finish()
@@ -218,7 +210,6 @@ impl Node {
                 (0, 1..=3) => Value::File(FileState {
                     mode: Mode::from_byte(kind)?,
                     content: ContentId::from_bytes(r.array()?),
-                    size: r.u64()?,
                 }),
                 _ => return Err(r.bad("kind invalid for level")),
             };
@@ -248,82 +239,6 @@ impl Node {
 /// The root of an empty repo: the empty folder node. It is never stored; every reader knows it.
 pub fn empty_root() -> NodeId {
     NodeId::of(&Node::empty().encode())
-}
-
-/// Where tree nodes live. Implementations store and return raw bytes; the tree verifies every
-/// node it reads against its ID, so a store needs no checks of its own.
-pub trait NodeStore {
-    /// The bytes stored under `id`, if any.
-    fn get(&self, id: &NodeId) -> Result<Option<Vec<u8>>>;
-    /// Stores a node whose hash is `id`. Storing an ID twice is harmless.
-    fn put(&self, id: &NodeId, bytes: &[u8]) -> Result<()>;
-}
-
-impl<S: NodeStore + ?Sized> NodeStore for &S {
-    fn get(&self, id: &NodeId) -> Result<Option<Vec<u8>>> {
-        (**self).get(id)
-    }
-    fn put(&self, id: &NodeId, bytes: &[u8]) -> Result<()> {
-        (**self).put(id, bytes)
-    }
-}
-
-/// An in-memory node store. It counts reads and writes, so tests and probes can bound the
-/// work an operation does.
-#[derive(Default)]
-pub struct MemoryStore {
-    nodes: Mutex<HashMap<NodeId, Arc<[u8]>>>,
-    reads: AtomicU64,
-    writes: AtomicU64,
-}
-
-impl MemoryStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Distinct nodes held.
-    pub fn len(&self) -> usize {
-        self.lock().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
-
-    /// `get` calls since the last reset.
-    pub fn reads(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
-    }
-
-    /// `put` calls since the last reset.
-    pub fn writes(&self) -> u64 {
-        self.writes.load(Ordering::Relaxed)
-    }
-
-    pub fn reset_counts(&self) {
-        self.reads.store(0, Ordering::Relaxed);
-        self.writes.store(0, Ordering::Relaxed);
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NodeId, Arc<[u8]>>> {
-        // A panic while holding the map cannot leave it half-written: inserts are atomic.
-        self.nodes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-}
-
-impl NodeStore for MemoryStore {
-    fn get(&self, id: &NodeId) -> Result<Option<Vec<u8>>> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        Ok(self.lock().get(id).map(|bytes| bytes.to_vec()))
-    }
-    fn put(&self, id: &NodeId, bytes: &[u8]) -> Result<()> {
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.lock().entry(*id).or_insert_with(|| bytes.into());
-        Ok(())
-    }
 }
 
 /// Tree operations over one store. Each call keeps its own cache of the nodes it has read or
@@ -519,12 +434,20 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
     }
 
     /// The child node of an item above level 0, checked against what its parent says of it.
-    fn child(&self, parent: &Node, item: &Item) -> Result<Arc<Node>> {
+    /// A child holds exactly the names after its preceding sibling's last name, up to its own:
+    /// without the lower bound, two hash-valid children could both hold one name.
+    fn child(&self, parent: &Node, index: usize) -> Result<Arc<Node>> {
+        let item = &parent.items[index];
         let id = item.child().ok_or_else(|| {
             Error::Corrupt(format!("item {} above level 0 is an entry", item.name))
         })?;
         let child = self.get(id)?;
-        if child.level + 1 != parent.level || child.items.is_empty() || child.last() != item.name {
+        let after_sibling = index == 0
+            || child
+                .items
+                .first()
+                .is_some_and(|first| first.name > parent.items[index - 1].name);
+        if child.level + 1 != parent.level || child.last() != item.name || !after_sibling {
             return Err(Error::Corrupt(format!(
                 "tree node {id} does not match its parent"
             )));
@@ -716,7 +639,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
                 _ => node.items.len() - 1,
             };
             rightmost &= index + 1 == node.items.len();
-            node = self.child(&node, &node.items[index])?;
+            node = self.child(&node, index)?;
         }
         if node.level != level || (after && node.last() <= name) {
             return Ok(None);
@@ -765,7 +688,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             if node.level == 0 || node.items.len() > 1 {
                 return Ok(Some(root));
             }
-            self.child(&node, &node.items[0])?;
+            self.child(&node, 0)?;
             root = node.items[0].child().expect("checked by child()");
         }
     }
@@ -788,8 +711,8 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             out.extend(node.items.iter().cloned());
             return Ok(());
         }
-        for item in &node.items {
-            self.leaves(&*self.child(node, item)?, out)?;
+        for index in 0..node.items.len() {
+            self.leaves(&*self.child(node, index)?, out)?;
         }
         Ok(())
     }
@@ -898,9 +821,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
                     .into_iter()
                     .map(|slot| match slot {
                         Slot::Read(id, node) => Ok((id, node)),
-                        Slot::Unread(id, parent, index) => {
-                            Ok((id, self.child(&parent, &parent.items[index])?))
-                        }
+                        Slot::Unread(id, parent, index) => Ok((id, self.child(&parent, index)?)),
                     })
                     .collect()
             };

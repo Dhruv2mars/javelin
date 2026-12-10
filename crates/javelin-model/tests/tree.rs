@@ -444,10 +444,10 @@ fn nodes_decode_only_from_canonical_bytes() {
     leaf.extend([1, 0]);
     for name in *b"ba" {
         leaf.extend([1, 0, 1, name]);
-        leaf.extend([0; 40]);
+        leaf.extend([0; 32]);
     }
     assert!(Node::decode(&leaf).is_err());
-    leaf.truncate(15 + 44);
+    leaf.truncate(15 + 36);
     assert!(Node::decode(&leaf).is_ok());
     let mut bad_name = leaf.clone();
     bad_name[18] = b'/';
@@ -455,6 +455,38 @@ fn nodes_decode_only_from_canonical_bytes() {
     let mut bad_mode = leaf.clone();
     bad_mode[15] = 9;
     assert!(Node::decode(&bad_mode).is_err());
+}
+
+/// Two children that each decode and hash correctly, but whose name ranges overlap: "b" could
+/// live in either. A read that reaches the second child refuses the tree.
+#[test]
+fn children_with_overlapping_name_ranges_are_refused() {
+    fn node(level: u8, items: &[(u8, &str, [u8; 32])]) -> Vec<u8> {
+        let mut bytes = b"javelin-node\0".to_vec();
+        bytes.extend([1, level]);
+        for (kind, name, payload) in items {
+            bytes.push(*kind);
+            bytes.extend((name.len() as u16).to_be_bytes());
+            bytes.extend(name.as_bytes());
+            bytes.extend(payload);
+        }
+        bytes
+    }
+    let store = MemoryStore::new();
+    let put = |bytes: Vec<u8>| {
+        let id = NodeId::of(&bytes);
+        store.put(&id, &bytes).unwrap();
+        *id.as_bytes()
+    };
+    let left = put(node(0, &[(1, "a", [1; 32]), (1, "c", [2; 32])]));
+    let right = put(node(0, &[(1, "b", [3; 32]), (1, "d", [4; 32])]));
+    let root = NodeId::from_bytes(put(node(1, &[(0, "c", left), (0, "d", right)])));
+    let tree = Tree::new(&store);
+    assert!(matches!(tree.files(root), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        tree.lookup(root, &path("d")),
+        Err(Error::Corrupt(_))
+    ));
 }
 
 #[test]
@@ -540,7 +572,6 @@ fn the_publish_change_list_uses_the_reference_state_of_section_9() {
     let content = |n| FileState {
         content: javelin_model::ContentId::of(&[n]),
         mode: Mode::File,
-        size: 1,
     };
     // V1 is the base B: x holds 1.
     let v1 = tree.build([(path("x"), content(1))]).unwrap();

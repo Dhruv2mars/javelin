@@ -50,7 +50,6 @@ fn file(seed: u64) -> FileState {
     FileState {
         content: ContentId::of(&seed.to_be_bytes()),
         mode: Mode::File,
-        size: seed % 100_000,
     }
 }
 

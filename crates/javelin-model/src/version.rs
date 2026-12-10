@@ -16,7 +16,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     ActionId, Error, LayerId, NodeId, Result, SessionRecordId, VersionHash,
     change::ChangeList,
-    tree::{NodeStore, Tree},
+    store::NodeStore,
+    tree::Tree,
     wire::{Reader, Writer},
 };
 

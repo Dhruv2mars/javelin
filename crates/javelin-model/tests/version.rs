@@ -85,7 +85,6 @@ fn the_hash_changes_with_every_covered_field() {
         "mode",
         edit(&|c| c.state.as_mut().unwrap().mode = javelin_model::Mode::Symlink),
     ));
-    variants.push(("size", edit(&|c| c.state.as_mut().unwrap().size += 1)));
     variants.push(("path", edit(&|c| c.path = path("src/other.rs"))));
     variants.push(("delete", edit(&|c| c.state = None)));
     let mut v = base.clone();

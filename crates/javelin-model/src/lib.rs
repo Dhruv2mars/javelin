@@ -17,6 +17,7 @@ mod chunk;
 mod code;
 mod id;
 mod path;
+mod store;
 mod tree;
 mod version;
 mod wire;
@@ -26,9 +27,9 @@ pub use chunk::{
     AVG_CHUNK, CHUNK_THRESHOLD, ChunkEntry, ChunkList, ChunkRef, Chunked, Chunker, ContentLayout,
     ContentVerifier, GEAR, GEAR_SEED, MAX_CHUNK, MIN_CHUNK,
 };
+pub use store::{MemoryStore, NodeStore};
 pub use tree::{
-    Entry, FileState, MAX_LEVEL, MAX_NODE, MemoryStore, NODE_FORCE, NODE_TARGET, Node, NodeStore,
-    Tree, empty_root,
+    Entry, FileState, MAX_LEVEL, MAX_NODE, NODE_FORCE, NODE_TARGET, Node, Tree, empty_root,
 };
 pub use version::{CheckStatus, MAX_PUBLISHER, NewVersion, Publisher, VersionRecord, verify_chain};
 

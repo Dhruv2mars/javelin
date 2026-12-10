@@ -49,6 +49,5 @@ pub fn file(seed: u64) -> FileState {
         } else {
             Mode::File
         },
-        size: seed % 10_000,
     }
 }
