@@ -207,14 +207,22 @@ impl Store {
         let save = record
             .save()
             .ok_or_else(|| Error::Invalid(format!("position {at} is not a save")))?;
-        let verified = |bytes: Vec<u8>, id: &ContentId| -> Result<Vec<u8>> {
+        // Every piece is checked against its hash and the length the save records: a hash
+        // alone would let a save hand out more or fewer bytes than its size.
+        let verified = |bytes: Vec<u8>, id: &ContentId, len: u64| -> Result<Vec<u8>> {
             id.verify(&bytes)
                 .map_err(|error| Error::Corrupt(format!("save {at}: {error}")))?;
+            if bytes.len() as u64 != len {
+                return Err(Error::Corrupt(format!(
+                    "save {at}: {id} is {} bytes where the save records {len}",
+                    bytes.len()
+                )));
+            }
             Ok(bytes)
         };
         let whole = |fetch: Fetch<'_>| -> Result<ContentRead> {
             Ok(match fetch(&save.content)? {
-                Some(bytes) => ContentRead::Bytes(verified(bytes, &save.content)?),
+                Some(bytes) => ContentRead::Bytes(verified(bytes, &save.content, save.size)?),
                 None => ContentRead::NotLocal {
                     content: save.content,
                     missing: vec![save.content],
@@ -223,7 +231,11 @@ impl Store {
         };
         let chunks = match &save.body {
             Body::Inline(bytes) => {
-                return Ok(ContentRead::Bytes(verified(bytes.clone(), &save.content)?));
+                return Ok(ContentRead::Bytes(verified(
+                    bytes.clone(),
+                    &save.content,
+                    save.size,
+                )?));
             }
             Body::Elsewhere | Body::Reclaimed { chunks: _ } if save.body.chunks().is_empty() => {
                 return whole(fetch);
@@ -235,10 +247,11 @@ impl Store {
         for chunk in chunks {
             let piece = match self.chunk(&chunk.id)? {
                 Some(piece) => Some(piece),
-                None => fetch(&chunk.id)?
-                    .map(|piece| verified(piece, &chunk.id))
-                    .transpose()?,
+                None => fetch(&chunk.id)?,
             };
+            let piece = piece
+                .map(|piece| verified(piece, &chunk.id, u64::from(chunk.len)))
+                .transpose()?;
             match piece {
                 Some(piece) if missing.is_empty() => bytes.extend_from_slice(&piece),
                 Some(_) => {}
@@ -251,7 +264,11 @@ impl Store {
                 missing,
             });
         }
-        Ok(ContentRead::Bytes(verified(bytes, &save.content)?))
+        Ok(ContentRead::Bytes(verified(
+            bytes,
+            &save.content,
+            save.size,
+        )?))
     }
 
     /// Reads every byte of the log and checks it all: headers, footers, whole-segment

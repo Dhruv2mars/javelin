@@ -267,15 +267,24 @@ impl Log {
                         chunk.id.verify(bytes).map_err(invalid)?;
                     }
                 }
+                // A chunk the log already holds is named, not written again; it must have the
+                // length the caller declares, or the save would promise bytes it doesn't hold.
                 let held = self.guarded(|log| {
-                    let index = log.store.chunk_index()?;
-                    Ok(chunks
+                    chunks
                         .iter()
-                        .map(|chunk| index.contains_key(&chunk.id))
-                        .collect::<Vec<_>>())
+                        .map(|chunk| log.store.chunk_len(&chunk.id))
+                        .collect::<Result<Vec<_>>>()
                 })?;
+                if let Some((chunk, len)) = chunks.iter().zip(&held).find_map(|(chunk, held)| {
+                    held.filter(|&len| len != chunk.len).map(|len| (chunk, len))
+                }) {
+                    return Err(Error::Invalid(format!(
+                        "{}: chunk {} is {len} bytes in this log, not {}",
+                        save.path, chunk.id, chunk.len
+                    )));
+                }
                 let mut refs = Vec::with_capacity(chunks.len());
-                for (chunk, held) in chunks.iter().zip(held) {
+                for (chunk, held) in chunks.iter().zip(held.iter().map(Option::is_some)) {
                     if let Some(bytes) = chunk.bytes
                         && !held
                         && !new_chunks.iter().any(|(id, _)| *id == chunk.id)

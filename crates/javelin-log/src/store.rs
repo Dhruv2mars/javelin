@@ -725,6 +725,25 @@ impl Store {
         }
     }
 
+    /// The length of a chunk this log holds, read from its frame header; `None` when the log
+    /// holds none.
+    pub(crate) fn chunk_len(&mut self, id: &ContentId) -> Result<Option<u32>> {
+        let Some(&(i, offset)) = self.chunk_index()?.get(id) else {
+            return Ok(None);
+        };
+        let file = self.file(i)?;
+        let path = &self.segs[i].path;
+        let mut header = [0; FRAME_HEADER];
+        file.read_exact_at(&mut header, u64::from(offset))
+            .map_err(|error| short(error, path, u64::from(offset)))?;
+        match format::parse_head(&header) {
+            Some(head) if head.kind == Kind::Chunk && head.len >= 32 => {
+                Ok(Some((head.len - 32) as u32))
+            }
+            _ => Err(corrupt(path, format!("byte {offset} is not a chunk frame"))),
+        }
+    }
+
     /// A chunk's bytes from this log, verified against its ID; `None` when the log has none.
     pub(crate) fn chunk(&mut self, id: &ContentId) -> Result<Option<Vec<u8>>> {
         let Some(&(i, offset)) = self.chunk_index()?.get(id) else {
