@@ -614,6 +614,12 @@ impl<'a> Session<'a> {
     /// Drains once more, then makes the holds and the index durable as the rules require.
     pub(crate) fn close(&mut self, sink: &mut dyn SaveSink, walk: bool) -> Result<Report> {
         self.drain(sink, walk)?;
+        self.finish()
+    }
+
+    /// Makes the holds and the index durable without draining: for a hook, which drains only
+    /// what its budget allows.
+    pub(crate) fn finish(&mut self) -> Result<Report> {
         self.holds.save()?;
         self.index.write()?;
         Ok(std::mem::take(&mut self.report))

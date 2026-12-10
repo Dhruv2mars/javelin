@@ -9,12 +9,13 @@
 //!   pending file for the next lock taker.
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use crate::{
-    Result,
+    RepoPath, Result,
     checkpoint::needs_finisher,
     journal::{ChangeSource, Coverage},
     lock::{HOOK_LOCK_WAIT, SaveLock, append_pending, mark_dirty},
@@ -95,7 +96,7 @@ pub fn on_command(
 fn save_or_queue(
     layer: Layer<'_>,
     sink: &mut dyn SaveSink,
-    paths: &[crate::RepoPath],
+    paths: &[RepoPath],
     hook: &mut Hook,
 ) -> Result<()> {
     if paths.is_empty() {
@@ -106,9 +107,19 @@ fn save_or_queue(
         Some(lock) => {
             let started = Instant::now();
             let mut session = Session::open(layer, lock, sink)?;
-            session.drain(sink, false)?;
+            // The hook's own paths first, then what earlier hooks queued, all within the budget.
+            let drained = session.lock.take_pending()?;
+            let mine: BTreeSet<&RepoPath> = paths.iter().collect();
+            let mut todo = paths.to_vec();
+            todo.extend(
+                drained
+                    .paths
+                    .iter()
+                    .filter(|path| !mine.contains(path))
+                    .cloned(),
+            );
             let mut done = 0;
-            for batch in paths.chunks(SAVE_BATCH) {
+            for batch in todo.chunks(SAVE_BATCH) {
                 // The first batch always goes: a slow start still makes progress.
                 if done > 0 && started.elapsed() >= SAVE_BUDGET {
                     break;
@@ -116,22 +127,22 @@ fn save_or_queue(
                 session.reconcile(sink, Target::Paths(batch), false)?;
                 done += batch.len();
             }
-            let report = session.close(sink, false)?;
-            drop(session);
+            let report = session.finish()?;
             if report.folders_left {
                 hook.dirty_since = Some(mark_dirty(control)?);
             }
             hook.saved = Some(report);
-            // Queued only now: the session's close drains the pending file, and these are
-            // for the next lock taker.
-            queue(control, &paths[done..], hook)?;
+            // The rest goes back in the queue before the drained files are forgotten, so a kill
+            // in between leaves duplicates, never a lost path.
+            queue(control, &todo[done..], hook)?;
+            drained.done()?;
         }
         None => queue(control, paths, hook)?,
     }
     Ok(())
 }
 
-fn queue(control: &std::path::Path, paths: &[crate::RepoPath], hook: &mut Hook) -> Result<()> {
+fn queue(control: &std::path::Path, paths: &[RepoPath], hook: &mut Hook) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
