@@ -166,7 +166,9 @@ impl Log {
         self.store.tail()
     }
 
-    /// The last checkpoint with capture complete.
+    /// The last checkpoint with capture complete whose flush returned: everything through it
+    /// survives power loss. A checkpoint a killed writer left unflushed counts once the next
+    /// checkpoint's flush covers it.
     pub fn checkpointed(&self) -> Position {
         self.store.checkpointed
     }
@@ -332,17 +334,48 @@ impl Log {
         )?;
         self.guarded(|log| {
             log.put(&frame, Kind::Checkpoint, position, None)?;
-            // Every segment but the open one was flushed when it was sealed, and the folder
-            // when the open one was created, so one flush covers the whole log.
-            let i = log.store.segs.len() - 1;
-            log.store.file(i)?.full_flush()?;
+            log.flush_tail()?;
             log.store.last_checkpoint = position;
             if capture_complete {
                 log.store.checkpointed = position;
             }
+            // After the flush, so a hint always names a flushed checkpoint.
             log.write_hint();
             Ok(position)
         })
+    }
+
+    /// Makes every record through the tail survive power loss. Every segment but the open one
+    /// was flushed when it was sealed, so one full flush of the open one covers the log, plus,
+    /// once per segment at most, its folder entry when no flush of it is known (a killed
+    /// writer made the segment and died before flushing the folder).
+    pub(crate) fn flush_tail(&mut self) -> Result<()> {
+        let Some(i) = self.store.segs.len().checked_sub(1) else {
+            return Ok(());
+        };
+        self.store.file(i)?.full_flush()?;
+        if !self.store.entry_durable {
+            self.flush_folder(i == 0)?;
+            self.store.entry_durable = true;
+        }
+        self.store.confirm();
+        Ok(())
+    }
+
+    /// Flushes the log folder's entries, and on its first segment the folder's own entry in
+    /// its parent, since the log folder may be new.
+    fn flush_folder(&self, first_segment: bool) -> Result<()> {
+        self.store.disk.flush_dir(&self.store.dir)?;
+        if first_segment
+            && let Some(parent) = self
+                .store
+                .dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            self.store.disk.flush_dir(parent)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn usable(&self) -> Result<()> {
@@ -442,17 +475,8 @@ impl Log {
         let path = self.store.dir.join(seg_name(next, part));
         let file = self.store.disk.create_new(&path)?;
         file.write_all_at(&segment::segment_header(next, part), 0)?;
-        self.store.disk.flush_dir(&self.store.dir)?;
-        if first_segment
-            && let Some(parent) = self
-                .store
-                .dir
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            // The log folder itself may be new.
-            self.store.disk.flush_dir(parent)?;
-        }
+        self.flush_folder(first_segment)?;
+        self.store.entry_durable = true;
         self.store.segs.push(Seg {
             first: next,
             part,
@@ -464,6 +488,11 @@ impl Log {
     }
 
     fn seal(&mut self, i: usize) -> Result<()> {
+        // The footer carries flushed checkpoints only, so a recovered checkpoint no flush
+        // covered yet gets one first (once per recovery at most).
+        if self.store.unconfirmed_checkpoint != Position::ZERO {
+            self.flush_tail()?;
+        }
         self.store.ensure_prefix(i)?;
         let file = self.store.file(i)?;
         let first = self.store.segs[i].first;

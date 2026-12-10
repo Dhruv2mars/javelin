@@ -1,6 +1,7 @@
 //! Tests on the simulated disk: crash points, power loss, torn tails, readers and reclaim.
 
 mod crash;
+mod durable;
 mod reader;
 mod reclaim;
 mod roundtrip;

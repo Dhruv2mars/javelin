@@ -303,6 +303,17 @@ pub(crate) fn read_hint(disk: &dyn Disk, dir: &Path) -> Option<Hint> {
     sidecar::decode_hint(&bytes)
 }
 
+/// True when a whole, checksummed frame follows a segment's header.
+fn holds_a_frame(file: &Arc<dyn DiskFile>, len: u64) -> io::Result<bool> {
+    if len <= HEADER {
+        return Ok(false);
+    }
+    Ok(matches!(
+        Cursor::new(file.clone(), HEADER, len).step(false)?,
+        Step::Frame { .. }
+    ))
+}
+
 /// True when the hint's checkpoint frame is where it says, whole and checksummed.
 fn hint_holds(file: &dyn DiskFile, path: &Path, len: u64, hint: &Hint, first: Position) -> bool {
     hint.offset >= HEADER
@@ -377,9 +388,19 @@ pub(crate) struct Store {
     pub dir: PathBuf,
     pub segs: Vec<Seg>,
     pub writable: bool,
-    /// The last checkpoint with capture complete, and the last checkpoint of either kind.
+    /// The last checkpoint with capture complete, and the last checkpoint of either kind, of
+    /// those known flushed: the flush returned (the writer's own, or one a footer or the tail
+    /// hint vouches for, both written after it). Everything through them survives power loss.
     pub checkpointed: Position,
     pub last_checkpoint: Position,
+    /// The last checkpoint, and the last with capture complete, that a scan of the open
+    /// segment found past the flushed ones (0: none). A killed writer may have died before
+    /// their flush, so they count only once a flush covers them ([`Store::confirm`]).
+    pub unconfirmed_checkpoint: Position,
+    pub unconfirmed_complete: Position,
+    /// The open segment's folder entry is known flushed: the writer made the segment, or a
+    /// checkpoint in it was confirmed. A segment a killed writer made may not be.
+    pub entry_durable: bool,
     /// Chunk ID to (segment index, byte offset).
     chunk_index: Option<HashMap<ContentId, (usize, u32)>>,
 }
@@ -401,8 +422,12 @@ impl Store {
         let hint = read_hint(&*disk, dir);
         let mut repairs = Repairs::default();
         let mut tail = None;
+        // Checkpoints known flushed (from a footer or the hint, written only after a flush), and
+        // checkpoints a scan found that no flush is known to cover.
         let mut tail_complete = Position::ZERO;
         let mut tail_checkpoint = Position::ZERO;
+        let mut unconfirmed = (Position::ZERO, Position::ZERO);
+        let mut entry_durable = true;
         while let Some(&(first, part)) = firsts.last() {
             let path = dir.join(seg_name(first, part));
             let file = match disk.open(&path, writable) {
@@ -415,6 +440,8 @@ impl Store {
                 Err(error) => return Err(error.into()),
             };
             let len = file.len()?;
+            // The hint names a checkpoint in this segment that a flush covered.
+            let hinted = hint.filter(|hint| hint.segment == first && hint.part == part);
             let mut header = [0; SEGMENT_HEADER];
             let header_ok = len >= HEADER && {
                 file.read_exact_at(&mut header, 0)?;
@@ -422,7 +449,15 @@ impl Store {
             };
             if !header_ok {
                 // A segment's header lands before any of its records, and a checkpoint in the
-                // segment flushes it; a bad one means the segment was being created.
+                // segment flushes it. A bad one with nothing after it means the segment was
+                // being created; with records after it, or a flushed checkpoint in it, the
+                // header was damaged.
+                if hinted.is_some() || holds_a_frame(&file, len)? {
+                    return Err(corrupt(
+                        &path,
+                        "the segment header is damaged, and records follow it",
+                    ));
+                }
                 if writable {
                     repairs.set_aside.push(set_aside(&*disk, dir, &path, len)?);
                 }
@@ -444,11 +479,20 @@ impl Store {
                 });
                 break;
             }
-            let start = hint.filter(|hint| {
-                hint.segment == first
-                    && hint.part == part
-                    && hint_holds(&*file, &path, len, hint, first)
-            });
+            // Bytes through the hinted checkpoint were flushed, so damage there is corruption,
+            // never a torn tail; only what follows it can be torn.
+            if let Some(hint) = hinted
+                && !hint_holds(&*file, &path, len, &hint, first)
+            {
+                return Err(corrupt(
+                    &path,
+                    format!(
+                        "the flushed checkpoint {} at byte {} is damaged",
+                        hint.position, hint.offset
+                    ),
+                ));
+            }
+            let start = hinted;
             let (from, expected) =
                 start.map_or((HEADER, first), |hint| (hint.offset, hint.position));
             let found = scan(&file, from, len, expected)?;
@@ -456,9 +500,12 @@ impl Store {
                 tail_complete = hint.last_complete;
                 tail_checkpoint = hint.position;
             }
-            tail_complete = tail_complete.max(found.last_complete);
-            if let Some((position, _)) = found.last_checkpoint {
-                tail_checkpoint = position;
+            // A checkpoint confirmed in this segment means its folder entry was flushed too.
+            entry_durable = start.is_some();
+            if let Some((position, _)) = found.last_checkpoint
+                && position > tail_checkpoint
+            {
+                unconfirmed = (position, found.last_complete);
             }
             if found.end < len && writable {
                 let why = found
@@ -508,6 +555,9 @@ impl Store {
             writable,
             checkpointed: tail_complete,
             last_checkpoint: tail_checkpoint,
+            unconfirmed_checkpoint: unconfirmed.0,
+            unconfirmed_complete: unconfirmed.1,
+            entry_durable,
             chunk_index: None,
         };
         if let Some(tail) = tail {
@@ -524,6 +574,14 @@ impl Store {
             }
         }
         Ok((store, repairs))
+    }
+
+    /// Counts the checkpoints a scan found, once a flush covers the whole open segment.
+    pub(crate) fn confirm(&mut self) {
+        self.last_checkpoint = self.last_checkpoint.max(self.unconfirmed_checkpoint);
+        self.checkpointed = self.checkpointed.max(self.unconfirmed_complete);
+        self.unconfirmed_checkpoint = Position::ZERO;
+        self.unconfirmed_complete = Position::ZERO;
     }
 
     pub(crate) fn file(&mut self, i: usize) -> Result<Arc<dyn DiskFile>> {

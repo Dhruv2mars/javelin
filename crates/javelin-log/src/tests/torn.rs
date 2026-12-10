@@ -53,10 +53,28 @@ fn a_torn_tail_is_cut_at_the_last_whole_record_for_every_cut_offset() {
     let hint = clean.read_file(&dir().join(HINT_NAME)).unwrap();
     let frames = frames(&full);
     assert_eq!(frames.iter().filter(|f| f.2 == Kind::Chunk).count(), 3);
-    for len in 0..=full.len() {
+    // The hint names the last checkpoint, flushed: bytes through it can't be a torn tail.
+    let flushed_end = frames
+        .iter()
+        .filter(|f| f.2 == Kind::Checkpoint)
+        .map(|f| f.1)
+        .max()
+        .unwrap();
+    for (len, with_hint) in (0..=full.len()).flat_map(|len| [(len, false), (len, true)]) {
         let sim = Sim::new();
         sim.put_file(&first_segment(), &full[..len]);
-        sim.put_file(&dir().join(HINT_NAME), &hint);
+        if with_hint {
+            sim.put_file(&dir().join(HINT_NAME), &hint);
+        }
+        if with_hint && len < flushed_end {
+            let before = sim.snapshot();
+            assert!(
+                matches!(try_open(&sim, Options::default()), Err(Error::Corrupt(_))),
+                "cut at {len}"
+            );
+            assert_eq!(sim.snapshot(), before, "cut at {len}");
+            continue;
+        }
         let expected = frames
             .iter()
             .filter(|f| f.2.is_record() && f.1 <= len)
@@ -264,6 +282,28 @@ fn a_sealed_last_segment_is_checked_whole_and_scanned_when_its_seal_is_torn() {
     assert_eq!(all(&mut log), records[..sealed_tail.get() as usize]);
     assert_eq!(save(&mut log, "next", b"x").unwrap(), sealed_tail.next());
     assert!(log.verify().unwrap().is_clean());
+}
+
+#[test]
+fn a_damaged_header_on_a_populated_last_segment_is_corruption() {
+    let (sim, records) = segmented();
+    let last = segment_files(&sim).pop().unwrap();
+    let original = sim.read_file(&last).unwrap();
+    assert!(frames(&original).iter().any(|f| f.2.is_record()));
+    sim.remove_file(&dir().join(HINT_NAME));
+    let mut bad = original.clone();
+    bad[3] ^= 1;
+    sim.put_file(&last, &bad);
+    let before = sim.snapshot();
+    assert!(matches!(try_open(&sim, small()), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        crate::LogReader::open_on(sim.disk(), &dir()),
+        Err(Error::Corrupt(_))
+    ));
+    assert_eq!(sim.snapshot(), before, "nothing is set aside");
+    sim.put_file(&last, &original);
+    let (mut log, _) = open(&sim, small());
+    assert_eq!(all(&mut log), records);
 }
 
 /// Rewrites the footer of the segment before the open one, with a valid checksum.
