@@ -44,7 +44,7 @@ pub fn file(seed: u64) -> FileState {
     let bytes = seed.to_be_bytes();
     FileState {
         content: ContentId::of(&bytes),
-        mode: if seed % 7 == 0 {
+        mode: if seed.is_multiple_of(7) {
             Mode::Executable
         } else {
             Mode::File

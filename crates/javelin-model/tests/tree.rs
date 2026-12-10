@@ -112,8 +112,8 @@ fn random_changes(rng: &mut Rng, state: &State, count: usize) -> ChangeList {
     }
     // Keep only what still differs, so deletes of files re-added are not lost.
     let changes: Vec<Change> = changes
-        .into_iter()
-        .map(|(path, _)| {
+        .into_keys()
+        .map(|path| {
             let state = next.get(&path).copied();
             Change { path, state }
         })
@@ -442,7 +442,7 @@ fn nodes_decode_only_from_canonical_bytes() {
     // Names out of order.
     let mut leaf = b"javelin-node\0".to_vec();
     leaf.extend([1, 0]);
-    for name in [b'b', b'a'] {
+    for name in *b"ba" {
         leaf.extend([1, 0, 1, name]);
         leaf.extend([0; 40]);
     }

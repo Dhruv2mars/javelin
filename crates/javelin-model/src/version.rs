@@ -255,10 +255,11 @@ impl VersionRecord {
     /// first record.
     pub fn verify_follows(&self, previous: Option<(u64, VersionHash)>) -> Result<()> {
         let expected = match previous {
-            None => (1, None),
-            Some((number, hash)) => (number + 1, Some(hash)),
+            None => Some((1, None)),
+            // A predecessor at u64::MAX has no successor.
+            Some((number, hash)) => number.checked_add(1).map(|next| (next, Some(hash))),
         };
-        if (self.number, self.previous) != expected {
+        if expected != Some((self.number, self.previous)) {
             return Err(Error::Corrupt(format!(
                 "version {} does not follow {}",
                 self.number,

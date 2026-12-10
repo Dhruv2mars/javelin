@@ -236,6 +236,11 @@ fn a_chain_verifies_and_any_tampering_is_caught() {
     );
     assert_ne!(rewritten[2].hash(), records[2].hash());
 
+    assert!(
+        records[1]
+            .verify_follows(Some((u64::MAX, records[0].hash())))
+            .is_err()
+    );
     let mut dropped = records.clone();
     dropped.remove(2);
     assert!(verify_chain(&dropped, None).is_err(), "a gap");

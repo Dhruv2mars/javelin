@@ -190,7 +190,7 @@ impl ContentLayout {
                 let id = ContentId::from_bytes(r.array()?);
                 let count = r.u32()? as usize;
                 // Each entry is 36 bytes; check before allocating for a claimed count.
-                if r.remaining() != count * 36 {
+                if r.remaining() as u64 != count as u64 * 36 {
                     return Err(r.bad("chunk count does not match the bytes"));
                 }
                 let mut chunks = Vec::with_capacity(count);
@@ -280,25 +280,32 @@ impl Chunker {
                 at += skip;
                 continue;
             }
+            // One region at a time, so the loop tests one mask: up to the minimum (no cut),
+            // up to the average (the small mask), then up to the maximum (the large one).
+            let (mask, stop) = if self.len < MIN_CHUNK {
+                (0, MIN_CHUNK)
+            } else if self.len < AVG_CHUNK {
+                (MASK_SMALL, AVG_CHUNK)
+            } else {
+                (MASK_LARGE, MAX_CHUNK)
+            };
+            let room = ((stop - self.len) as usize).min(piece.len() - at);
+            let region = &piece[at..at + room];
             let mut fp = self.fp;
-            let mut len = self.len;
-            let mut cut = false;
-            while at < piece.len() {
-                fp = (fp << 1).wrapping_add(GEAR[piece[at] as usize]);
-                len += 1;
-                at += 1;
-                let mask = if len < AVG_CHUNK {
-                    MASK_SMALL
-                } else {
-                    MASK_LARGE
-                };
-                if (len >= MIN_CHUNK && fp & mask == 0) || len == MAX_CHUNK {
-                    cut = true;
+            let mut found = None;
+            for (i, &byte) in region.iter().enumerate() {
+                fp = (fp << 1).wrapping_add(GEAR[byte as usize]);
+                // Regions with a mask start at MIN_CHUNK, so any match here may cut.
+                if mask != 0 && fp & mask == 0 {
+                    found = Some(i + 1);
                     break;
                 }
             }
+            let used = found.unwrap_or(room);
             self.fp = fp;
-            self.len = len;
+            self.len += used as u32;
+            at += used;
+            let cut = found.is_some() || self.len == MAX_CHUNK;
             if cut {
                 self.hash(&piece[hashed..at]);
                 hashed = at;
