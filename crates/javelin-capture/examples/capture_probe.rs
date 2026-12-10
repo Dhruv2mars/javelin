@@ -204,6 +204,9 @@ fn main() {
     );
 
     // Exact-path hook: the agent wrote n files and names them.
+    let entries = LayerIndex::read(&dirs.control, Position(u64::MAX))
+        .unwrap()
+        .len();
     for n in [1usize, 10, 100] {
         let mut costs = Vec::new();
         let mut queued = 0;
@@ -219,15 +222,13 @@ fn main() {
             let at = Instant::now();
             let hook = on_paths(layer(), &mut sink, &paths).unwrap();
             costs.push(at.elapsed());
-            assert_eq!(
-                hook.saved.map_or(0, |report| report.saved.len()) + hook.queued,
-                n
-            );
+            // A hook also saves what an earlier one queued, so this can exceed n.
+            assert!(hook.saved.map_or(0, |report| report.saved.len()) + hook.queued >= n);
             queued += hook.queued;
         }
         let (p50, p95) = pct(costs);
         println!(
-            "hook_exact files={n} runs=50 p50_ms={p50:.2} p95_ms={p95:.2} queued_per_run={}",
+            "hook_exact files={n} index_entries={entries} runs=50 p50_ms={p50:.2} p95_ms={p95:.2} queued_per_run={}",
             queued / 50
         );
     }
@@ -342,7 +343,11 @@ fn source_text(len: usize) -> Vec<u8> {
         out.extend_from_slice(b"    ");
         for w in 0..words {
             if w > 0 {
-                out.push(if rng.next().is_multiple_of(5) { b'=' } else { b' ' });
+                out.push(if rng.next().is_multiple_of(5) {
+                    b'='
+                } else {
+                    b' '
+                });
             }
             out.extend_from_slice(WORDS[(rng.next() % 16) as usize].as_bytes());
         }
