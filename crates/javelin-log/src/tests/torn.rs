@@ -265,3 +265,58 @@ fn a_sealed_last_segment_is_checked_whole_and_scanned_when_its_seal_is_torn() {
     assert_eq!(save(&mut log, "next", b"x").unwrap(), sealed_tail.next());
     assert!(log.verify().unwrap().is_clean());
 }
+
+/// Rewrites the footer of the segment before the open one, with a valid checksum.
+fn forge_previous_footer(sim: &Sim, change: impl FnOnce(&mut segment::Footer)) {
+    let segments = segment_files(sim);
+    let previous = segments[segments.len() - 2].clone();
+    let bytes = sim.read_file(&previous).unwrap();
+    let file = sim.disk().open(&previous, false).unwrap();
+    let mut footer = crate::store::read_footer(&*file, bytes.len() as u64)
+        .unwrap()
+        .unwrap();
+    change(&mut footer);
+    let mut forged = bytes[..footer.start as usize].to_vec();
+    forged.extend_from_slice(&segment::encode_footer(&footer));
+    sim.put_file(&previous, &forged);
+}
+
+#[test]
+fn the_previous_segments_footer_is_checked_before_open_trusts_it() {
+    let (sim, records) = segmented();
+    let tail = records.last().unwrap().0;
+    let segments = segment_files(&sim);
+    let previous = segments[segments.len() - 2].clone();
+    let original = sim.read_file(&previous).unwrap();
+    sim.remove_file(&dir().join(HINT_NAME));
+
+    // A flipped bit in the footer's summary (its last complete checkpoint).
+    let (_, body_len, _) = segment::parse_trailer(
+        &original[original.len() - segment::TRAILER..],
+        original.len() as u64,
+    )
+    .unwrap();
+    let mut bad = original.clone();
+    bad[original.len() - segment::TRAILER - body_len + 24 + 7] ^= 0x40;
+    sim.put_file(&previous, &bad);
+    let opened = try_open(&sim, small()).map(|(log, _)| log.checkpointed());
+    assert!(matches!(opened, Err(Error::Corrupt(_))), "{opened:?}");
+
+    // A footer whose checksum holds but whose checkpoints lie past its records.
+    for forge in [
+        (|f: &mut segment::Footer| f.last_complete = Position(f.last.get() + 3)) as fn(&mut _),
+        |f: &mut segment::Footer| f.last_checkpoint = Position(f.last.get() + 1),
+        |f: &mut segment::Footer| {
+            f.last_complete = f.last;
+            f.last_checkpoint = Position(f.last.get() - 1);
+        },
+    ] {
+        sim.put_file(&previous, &original);
+        forge_previous_footer(&sim, forge);
+        let opened = try_open(&sim, small()).map(|(log, _)| log.checkpointed());
+        assert!(matches!(opened, Err(Error::Corrupt(_))), "{opened:?}");
+    }
+    sim.put_file(&previous, &original);
+    let (log, _) = open(&sim, small());
+    assert!(log.checkpointed() <= tail);
+}

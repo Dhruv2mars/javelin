@@ -252,21 +252,6 @@ pub(crate) fn read_footer(file: &dyn DiskFile, len: u64) -> io::Result<Option<Fo
     Ok(segment::decode_footer(&body, body_crc, start))
 }
 
-/// The summary at the start of a footer, without reading the rest of it.
-pub(crate) fn read_summary(file: &dyn DiskFile, len: u64) -> io::Result<Option<[Position; 4]>> {
-    if len < HEADER + TRAILER as u64 {
-        return Ok(None);
-    }
-    let mut trailer = [0; TRAILER];
-    file.read_exact_at(&mut trailer, len - TRAILER as u64)?;
-    let Some((start, _, _)) = segment::parse_trailer(&trailer, len) else {
-        return Ok(None);
-    };
-    let mut summary = [0; segment::FOOTER_SUMMARY];
-    file.read_exact_at(&mut summary, start)?;
-    Ok(segment::decode_summary(&summary))
-}
-
 /// CRC32C of a file's bytes before `end`.
 pub(crate) fn checksum(file: &dyn DiskFile, end: u64) -> io::Result<u32> {
     let mut sum = 0;
@@ -529,18 +514,11 @@ impl Store {
             segs.push(tail);
             store.segs = segs;
             if store.segs.len() >= 2 {
+                // The footer before the open segment, checked whole: its checkpoints are the
+                // flushed ones the open segment builds on.
                 let prev = store.segs.len() - 2;
-                let file = store.file(prev)?;
-                let path = store.segs[prev].path.clone();
-                let summary = read_summary(&*file, file.len()?)?
-                    .ok_or_else(|| corrupt(&path, "a sealed segment has no valid footer"))?;
-                let [first, last, checkpoint, complete] = summary;
-                if first != store.segs[prev].first || last.next() != store.segs[prev + 1].first {
-                    return Err(corrupt(
-                        &path,
-                        "positions do not continue into the next segment",
-                    ));
-                }
+                let footer = store.footer(prev)?;
+                let (checkpoint, complete) = (footer.last_checkpoint, footer.last_complete);
                 store.checkpointed = store.checkpointed.max(complete);
                 store.last_checkpoint = store.last_checkpoint.max(checkpoint);
             }
@@ -570,6 +548,13 @@ impl Store {
                 return Err(corrupt(
                     path,
                     "the footer's positions do not match the segment names",
+                ));
+            }
+            if footer.last_checkpoint > footer.last || footer.last_complete > footer.last_checkpoint
+            {
+                return Err(corrupt(
+                    path,
+                    "the footer's checkpoints lie outside the positions it covers",
                 ));
             }
             self.segs[i].state = SegState::Sealed(Some(footer));

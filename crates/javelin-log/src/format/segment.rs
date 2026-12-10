@@ -160,16 +160,6 @@ pub(crate) fn decode_footer(body: &[u8], body_crc: u32, start: u64) -> Option<Fo
     })
 }
 
-/// A footer's summary: (first, last, last checkpoint, last complete checkpoint).
-pub(crate) fn decode_summary(bytes: &[u8]) -> Option<[Position; 4]> {
-    let bytes = bytes.get(..FOOTER_SUMMARY)?;
-    let mut out = [Position::ZERO; 4];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = Position(u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().ok()?));
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
