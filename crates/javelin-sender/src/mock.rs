@@ -151,7 +151,7 @@ struct State {
 }
 
 enum Store {
-    Memory(Mutex<State>),
+    Memory(Box<Mutex<State>>),
     Folder(PathBuf),
 }
 
@@ -180,7 +180,7 @@ fn diverged() -> &'static str {
 impl MockNode {
     pub fn in_memory() -> Self {
         Self {
-            store: Store::Memory(Mutex::new(State::default())),
+            store: Store::Memory(Box::new(Mutex::new(State::default()))),
             active: Mutex::new(Active::default()),
         }
     }
