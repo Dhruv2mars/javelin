@@ -180,19 +180,26 @@ fn uploaded_never_moves_backward() {
 }
 
 #[test]
-fn many_edits_of_one_file_reclaim_to_about_one_payload() {
+fn a_thousand_edits_of_one_file_reclaim_to_about_one_payload() {
     let sim = Sim::new();
     let (mut log, _) = open(&sim, Options::default());
     let size = 100 << 10;
-    for i in 0..200 {
-        save(&mut log, "doc.bin", &bytes(i, size)).unwrap();
-        if i % 20 == 19 {
+    let mut edit = bytes(7, size);
+    for i in 0..1000u64 {
+        edit[..8].copy_from_slice(&i.to_le_bytes());
+        save(&mut log, "assets/model.bin", &edit).unwrap();
+        if i % 100 == 99 {
             checkpoint(&mut log).unwrap();
         }
     }
     set_uploaded(&sim, log.saved());
     let report = log.reclaim(&[]).unwrap();
-    assert!(report.bytes_before > 200 * size as u64);
+    assert_eq!(report.saves_reclaimed, 999);
+    assert!(report.bytes_before > 1000 * size as u64);
+    // One payload, plus the records reclaim keeps (about 70 bytes each).
     assert!(report.bytes_after < 2 * size as u64, "{report:?}");
-    assert_eq!(report.saves_reclaimed, 199);
+    assert_eq!(
+        log.read_content(Position(1009)).unwrap(),
+        ContentRead::Bytes(edit)
+    );
 }
