@@ -544,3 +544,6 @@ pub fn recover(
     }
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests;

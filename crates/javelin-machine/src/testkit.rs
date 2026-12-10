@@ -5,8 +5,11 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader},
     path::{Path, PathBuf},
+};
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
 };
 
@@ -64,13 +67,20 @@ pub fn tree(root: &Path) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries {
             let entry = entry.unwrap();
             if entry.file_type().unwrap().is_dir() {
                 stack.push(entry.path());
             } else {
-                let rel = entry.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                let rel = entry
+                    .path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 files.insert(rel, fs::read_to_string(entry.path()).unwrap_or_default());
             }
         }
@@ -82,7 +92,12 @@ pub fn tree(root: &Path) -> BTreeMap<String, String> {
 pub fn index(files: &BTreeMap<String, String>) -> BTreeMap<RepoPath, Expected> {
     files
         .iter()
-        .map(|(path, content)| (RepoPath::parse(path).unwrap(), Expected::of_bytes(content.as_bytes(), Mode::File)))
+        .map(|(path, content)| {
+            (
+                RepoPath::parse(path).unwrap(),
+                Expected::of_bytes(content.as_bytes(), Mode::File),
+            )
+        })
         .collect()
 }
 
@@ -110,7 +125,9 @@ impl Reconciler for FakeReconciler {
 }
 
 /// A rebuild that writes the tracked files, as clone-the-base-and-apply-the-log would.
-pub fn rebuild_from(tracked: &BTreeMap<String, String>) -> impl FnMut(&Path) -> std::io::Result<()> + '_ {
+pub fn rebuild_from(
+    tracked: &BTreeMap<String, String>,
+) -> impl FnMut(&Path) -> std::io::Result<()> + '_ {
     move |into: &Path| {
         fs::create_dir_all(into)?;
         for (path, content) in tracked {
@@ -157,6 +174,7 @@ pub fn kept(all: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+#[cfg(unix)]
 fn me() -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--nocapture", "--test-threads", "1", "--exact"]);
@@ -165,10 +183,12 @@ fn me() -> Command {
 
 /// A child process that holds a file: open for writing ("write"), mapped writable and shared
 /// with its descriptor closed ("map"), or open read-only ("read"). It holds until dropped.
+#[cfg(unix)]
 pub struct Holder {
     child: Child,
 }
 
+#[cfg(unix)]
 impl Holder {
     pub fn spawn(role: &str, path: &Path) -> Self {
         let mut child = me()
@@ -186,6 +206,8 @@ impl Holder {
                 return Self { child };
             }
         }
+        let _ = child.kill();
+        let _ = child.wait();
         panic!("the holder exited before holding {}", path.display());
     }
 
@@ -194,6 +216,7 @@ impl Holder {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Holder {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -279,7 +302,14 @@ fn scenario() {
                 saved: 0,
                 during: None,
             };
-            hibernate::hibernate(&layout.paths, &layout.trash, &hibernate::Rules::default(), &mut reconciler, Uninspectable::OtherUsersIgnored).unwrap();
+            hibernate::hibernate(
+                &layout.paths,
+                &layout.trash,
+                &hibernate::Rules::default(),
+                &mut reconciler,
+                Uninspectable::OtherUsersIgnored,
+            )
+            .unwrap();
         }
         "reopen" => {
             hibernate::reopen(&layout.paths, &layout.trash, &mut rebuild_from(&tracked)).unwrap();

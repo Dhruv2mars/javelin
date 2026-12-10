@@ -14,7 +14,11 @@ fn a_working_directory_inside_the_folder_is_seen_and_a_sibling_is_not() {
     fs::create_dir_all(layer.join("deep/er")).unwrap();
     fs::create_dir_all(&other).unwrap();
     // spawn returns after exec, and the working directory is set before exec.
-    let mut child = Command::new("sleep").arg("30").current_dir(layer.join("deep/er")).spawn().unwrap();
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .current_dir(layer.join("deep/er"))
+        .spawn()
+        .unwrap();
     let pid = child.id();
     let seen = snapshot();
     let used = seen.folder(&layer).unwrap();
@@ -37,8 +41,14 @@ fn a_file_open_for_writing_is_a_writer_and_a_read_only_open_is_not() {
     let seen = snapshot();
     let used = seen.folder(dir.path()).unwrap();
     let canonical = |path: &Path| fs::canonicalize(path).unwrap();
-    assert!(used.writing.contains(&(writer.pid(), canonical(&written))), "{used:?}");
-    assert!(used.reading.contains(&(reader.pid(), canonical(&read))), "{used:?}");
+    assert!(
+        used.writing.contains(&(writer.pid(), canonical(&written))),
+        "{used:?}"
+    );
+    assert!(
+        used.reading.contains(&(reader.pid(), canonical(&read))),
+        "{used:?}"
+    );
     assert!(!used.writing.iter().any(|(pid, _)| *pid == reader.pid()));
     assert!(used.in_use());
 
@@ -60,7 +70,10 @@ fn a_shared_writable_mapping_is_seen_after_its_descriptor_closes() {
     let holder = Holder::spawn("map", &mapped);
     let seen = snapshot();
     let used = seen.folder(dir.path()).unwrap();
-    assert!(used.mapped.iter().any(|(pid, _)| *pid == holder.pid()), "{used:?}");
+    assert!(
+        used.mapped.iter().any(|(pid, _)| *pid == holder.pid()),
+        "{used:?}"
+    );
     assert!(!used.writing.iter().any(|(pid, _)| *pid == holder.pid()));
     let file = seen.file(&fs::symlink_metadata(&mapped).unwrap());
     assert_eq!(file.mapped, [holder.pid()]);
@@ -73,7 +86,12 @@ fn an_idle_folder_is_in_use_only_through_unknown_processes() {
     for policy in [Uninspectable::InUse, Uninspectable::OtherUsersIgnored] {
         let seen = Snapshot::take(policy).unwrap();
         let used = seen.folder(dir.path()).unwrap();
-        assert!(used.cwd.is_empty() && used.reading.is_empty() && used.writing.is_empty() && used.mapped.is_empty());
+        assert!(
+            used.cwd.is_empty()
+                && used.reading.is_empty()
+                && used.writing.is_empty()
+                && used.mapped.is_empty()
+        );
         assert_eq!(used.in_use(), !seen.unknown().is_empty());
     }
 }

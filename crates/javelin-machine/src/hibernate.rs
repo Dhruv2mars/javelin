@@ -506,7 +506,12 @@ fn stash_walk(
                     disposable.insert(folder.clone());
                     continue;
                 }
-                if indexed_below(index, folder) {
+                // A folder with nothing indexed below moves whole, unless a declared warm
+                // folder is inside it. (Cache folders inside such a folder are kept with it:
+                // the safe side, and it saves walking whole untracked trees.)
+                if indexed_below(index, folder)
+                    || rules.warm_folders.iter().any(|warm| folder.contains(warm))
+                {
                     stash_walk(
                         &child_abs, &child_rel, index, rules, stash, tag, disposable, stashed,
                     )?;
@@ -755,3 +760,6 @@ fn recover_locked(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recove
     };
     Ok(Some(recovered))
 }
+
+#[cfg(test)]
+mod tests;
