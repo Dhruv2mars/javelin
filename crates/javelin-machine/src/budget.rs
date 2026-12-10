@@ -241,7 +241,7 @@ impl Budget {
 
     /// One read-modify-write under the budget lock. Stale reservations are settled first.
     /// `durable` flushes the record before the lock is released.
-    fn update<R>(
+    pub(crate) fn update<R>(
         &self,
         durable: bool,
         f: impl FnOnce(&mut BudgetRecord) -> Result<R>,

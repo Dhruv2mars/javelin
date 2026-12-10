@@ -40,10 +40,6 @@ impl Repo {
         Ok(out)
     }
 
-    pub(crate) fn pick_spare(&self, base: u64) -> Result<Option<String>> {
-        Ok(self.spares(base)?.into_iter().next())
-    }
-
     /// Fills spares of the current base up to [`SPARES`], each under a clone slot and a
     /// budget reservation, and drops spares of older bases. Never runs the pressure order:
     /// a spare is the first thing pressure drops, so none is made without free headroom.

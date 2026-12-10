@@ -565,8 +565,9 @@ fn durable_tree(root: &Path, written: &[PathBuf]) -> io::Result<()> {
     }
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
+        // Windows flushes only through a handle opened for writing.
         for path in written {
-            fs::File::open(path)?.sync_all()?;
+            fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
         }
         javelin_os::flush_dir(root)
     }

@@ -6,7 +6,7 @@ use std::{
 use javelin_model::ActionId;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Layout, Result, clone, sys};
+use crate::{Error, Layout, Result, sys};
 
 /// What a volume can do for Layers (vcs.md section 4, "Filesystem support matrix").
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -260,13 +260,13 @@ impl Volume {
 
 /// Tries the tree primitive, then the per-file one, in a fresh scratch folder.
 fn try_primitives(probe: &Path) -> Result<(Primitive, Option<String>)> {
-    let mut reasons = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     let src = probe.join("src");
     #[cfg(target_os = "linux")]
     {
-        if clone::create_base_dir(&src).is_ok() {
+        if crate::clone::create_base_dir(&src).is_ok() {
             fs::write(src.join("f"), b"javelin volume probe")?;
-            match clone::btrfs::snapshot(&src, &probe.join("snap")) {
+            match crate::clone::btrfs::snapshot(&src, &probe.join("snap")) {
                 Ok(()) => {
                     let _ = fs::remove_file(probe.join("snap/f"));
                     return Ok((Primitive::BtrfsSnapshot, None));
@@ -281,8 +281,8 @@ fn try_primitives(probe: &Path) -> Result<(Primitive, Option<String>)> {
     }
     #[cfg(target_os = "macos")]
     {
-        match clone::clone_tree(&src, &probe.join("tree")) {
-            Ok(report) if report.strategy == clone::Strategy::DirectoryClone => {
+        match crate::clone::clone_tree(&src, &probe.join("tree")) {
+            Ok(report) if report.strategy == crate::clone::Strategy::DirectoryClone => {
                 return Ok((Primitive::Clonefile, None));
             }
             Ok(_) => return Ok((Primitive::Reflink, None)),
@@ -291,7 +291,7 @@ fn try_primitives(probe: &Path) -> Result<(Primitive, Option<String>)> {
     }
     #[cfg(target_os = "linux")]
     {
-        match clone::clone_file(&src.join("f"), &probe.join("f")) {
+        match crate::clone::clone_file(&src.join("f"), &probe.join("f")) {
             Ok(()) => return Ok((Primitive::Reflink, None)),
             Err(e) => reasons.push(format!("FICLONE: {e}")),
         }
@@ -314,7 +314,7 @@ mod tests {
         let src = dir.path().join("a");
         fs::create_dir(&src).unwrap();
         fs::write(src.join("f"), b"x").unwrap();
-        let cloned = clone::clone_tree(&src, &dir.path().join("b"));
+        let cloned = crate::clone::clone_tree(&src, &dir.path().join("b"));
         assert_eq!(
             report.tier == Tier::Clone,
             cloned.is_ok(),

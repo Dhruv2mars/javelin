@@ -153,18 +153,24 @@ impl Repo {
         let id = LayerId::generate()?;
         let paths = self.repo.layer(&id);
         let owner = Owner::current()?;
-        let spare = if options.scope == Scope::Full && !options.lazy {
-            self.pick_spare(base)?
+        // Spares to try, starting at a place this ID picks, so a burst of creates spreads
+        // over the spares instead of all racing for the first.
+        let mut spares = if options.scope == Scope::Full && !options.lazy {
+            self.spares(base)?
         } else {
-            None
+            Vec::new()
         };
+        if !spares.is_empty() {
+            let start = id.as_bytes()[0] as usize % spares.len();
+            spares.rotate_left(start);
+        }
         let intent = self.repo.create_intent(&id);
-        CreateIntent {
+        let mut intent_record = CreateIntent {
             layer: id,
             owner: owner.clone(),
-            spare: spare.clone(),
-        }
-        .write(&intent)?;
+            spare: spares.first().cloned(),
+        };
+        intent_record.write(&intent)?;
         at(Step::Intent);
         let made = (|| -> Result<Created> {
             fs::create_dir(paths.dir())?;
@@ -197,9 +203,17 @@ impl Repo {
                     spare: false,
                 });
             }
-            if let Some(name) = &spare {
+            if !spares.is_empty() {
                 record.write(&paths.record())?;
                 at(Step::Record);
+            }
+            for (i, name) in spares.iter().enumerate() {
+                // The intent names the spare before the attempt, so recovery knows whose
+                // charge to move if this process dies right after winning it.
+                if i > 0 {
+                    intent_record.spare = Some(name.clone());
+                    intent_record.write(&intent)?;
+                }
                 // The rename is the claim: of several creates, exactly one wins each spare.
                 if fs::rename(self.repo.spares_dir().join(name), paths.work_dir()).is_ok() {
                     at(Step::SpareClaimed);
@@ -223,7 +237,7 @@ impl Repo {
                 .budget()
                 .admit(&Request::layer(id, entries, &paths.record()), pressure)?;
             at(Step::Reserved);
-            if spare.is_none() {
+            if spares.is_empty() {
                 record.write(&paths.record())?;
                 at(Step::Record);
             }
