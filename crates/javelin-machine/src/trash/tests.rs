@@ -408,6 +408,36 @@ fn recovery_retires_a_record_whose_folder_was_rebuilt_at_the_same_path() {
     assert!(layout.trash.list().unwrap().records.is_empty());
 }
 
+#[test]
+fn an_owner_and_a_recovery_racing_on_one_move_both_end_with_the_item_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    let identity = Identity::of(&layout.paths.folder).unwrap().unwrap();
+    let id = ItemId::generate().unwrap();
+    let record = layout.trash.new_record(
+        id,
+        ItemKind::Close,
+        &layout.paths.folder,
+        Shape::Folder { identity },
+    );
+    layout.trash.write_record(&record).unwrap();
+    // The drainer's recovery wins the rename; the owner then resumes with the same ID.
+    assert_eq!(layout.trash.finish_move(&id).unwrap(), MoveOutcome::Redone);
+    let again = layout.trash.trash_folder(FolderItem {
+        id: Some(id),
+        kind: ItemKind::Close,
+        layer: None,
+        entries: 0,
+        source: layout.paths.folder.clone(),
+        key: None,
+        check: None,
+    });
+    assert_eq!(again.unwrap(), id);
+    assert!(layout.trash.record(&id).unwrap().unwrap().moved);
+    assert!(layout.trash.list().unwrap().unrecorded.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_trash_move_killed_at_each_step_is_finished_by_recovery_and_loses_nothing() {

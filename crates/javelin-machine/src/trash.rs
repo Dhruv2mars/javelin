@@ -237,6 +237,12 @@ impl Trash {
         self.write_record(&record)?;
         kill::point("trash:recorded");
         if let Err(error) = rename::rename_new(&item.source, &record.trash_path) {
+            // A drainer's recovery may have moved it first; then the item is in the trash.
+            if Identity::of(&record.trash_path)? == Some(identity) {
+                record.moved = true;
+                self.write_record(&record)?;
+                return Ok(id);
+            }
             // Nothing moved; the record would only be retired by recovery.
             self.retire(&id)?;
             return Err(error);
@@ -271,7 +277,15 @@ impl Trash {
             return Ok(MoveOutcome::Marked);
         }
         if Identity::of(&record.source)? == Some(identity) {
-            rename::rename_new(&record.source, &record.trash_path)?;
+            if let Err(error) = rename::rename_new(&record.source, &record.trash_path) {
+                // The owner, still running, may have moved it first.
+                if Identity::of(&record.trash_path)? == Some(identity) {
+                    flush_dir(&self.dir)?;
+                    self.mark_moved(&mut record)?;
+                    return Ok(MoveOutcome::Marked);
+                }
+                return Err(error);
+            }
             flush_dir(&self.dir)?;
             flush_dir(parent_of(&record.source))?;
             self.mark_moved(&mut record)?;
