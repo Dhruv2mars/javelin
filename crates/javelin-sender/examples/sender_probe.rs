@@ -29,8 +29,11 @@ use javelin_os::FileLock;
 use javelin_sender::{
     Launch, LayerLogs, QueueFolder, SenderPaths, StartReason, ensure_running,
     fake::{FolderLogs, Record},
-    os_job::{JobCommand, LaunchdAgent, SystemdJob},
+    os_job::{JobCommand, SystemdJob},
 };
+
+#[cfg(unix)]
+use javelin_sender::os_job::LaunchdAgent;
 
 fn paths(root: &Path) -> SenderPaths {
     SenderPaths {
