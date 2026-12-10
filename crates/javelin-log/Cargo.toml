@@ -1,0 +1,14 @@
+[package]
+name = "javelin-log"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The local save log of one Layer: segments, checksummed record frames, torn-tail cut, checkpoints and reclaim."
+
+[dependencies]
+javelin-model = { path = "../javelin-model" }
+javelin-os = { path = "../javelin-os" }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,128 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The stable error codes and states of the agent interface (vcs.md section 11). A code never
+/// changes meaning; new ones are added at the end. Every error a command returns carries one
+/// of these and names the next command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// A command needs the node, such as restoring content not held locally.
+    Offline,
+    /// A second device appended to a Layer.
+    LayerDiverged,
+    /// An admitted operation can't fit and nothing can be freed; names the Layers to close.
+    BudgetExceeded,
+    /// `rebuild` asked on a shared dependency tree.
+    DepsShared,
+    /// `rebuild` asked with node_modules absent.
+    DepsMissing,
+    /// A save matched the secret check and is held.
+    SecretSuspected,
+    /// A new dist/, build/, key or cert path is held.
+    AmbiguousPathHeld,
+    /// A huge new folder is held.
+    BulkAddSuspected,
+    /// Publish while another session in the Layer has an open turn.
+    SiblingTurnOpen,
+    /// Publish while another Publish from the Layer is sent and unresolved.
+    PublishInFlight,
+    /// A checkpoint whose capture is still finishing.
+    PendingCapture,
+    /// Update or Stack skipped a path that a process has mapped for writing.
+    UpdateIncomplete,
+    /// The Javelin volume is at its reserve; saves and admissions refuse.
+    DiskFull,
+    /// A file over the size cap is held until saved with `--allow-large`.
+    LargeFileHeld,
+    /// Malformed input: a bad path, ID or flag. Nothing changed.
+    InvalidInput,
+    /// The named Layer, version or content does not exist here.
+    NotFound,
+    /// Stored bytes failed their checksum or hash and could not be repaired locally.
+    Corrupt,
+    /// Another process holds a lock this command needs; nothing changed, retry.
+    Busy,
+    /// A Publish met a structural conflict; the conflict list is in the response.
+    Conflict,
+    /// The operating system refused an I/O call that is not one of the cases above.
+    #[serde(rename = "io_error")]
+    Io,
+    /// This volume or platform can't do what was asked (for example a full Layer without clones).
+    Unsupported,
+}
+
+impl ErrorCode {
+    pub const ALL: [Self; 21] = [
+        Self::Offline,
+        Self::LayerDiverged,
+        Self::BudgetExceeded,
+        Self::DepsShared,
+        Self::DepsMissing,
+        Self::SecretSuspected,
+        Self::AmbiguousPathHeld,
+        Self::BulkAddSuspected,
+        Self::SiblingTurnOpen,
+        Self::PublishInFlight,
+        Self::PendingCapture,
+        Self::UpdateIncomplete,
+        Self::DiskFull,
+        Self::LargeFileHeld,
+        Self::InvalidInput,
+        Self::NotFound,
+        Self::Corrupt,
+        Self::Busy,
+        Self::Conflict,
+        Self::Io,
+        Self::Unsupported,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::LayerDiverged => "layer_diverged",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::DepsShared => "deps_shared",
+            Self::DepsMissing => "deps_missing",
+            Self::SecretSuspected => "secret_suspected",
+            Self::AmbiguousPathHeld => "ambiguous_path_held",
+            Self::BulkAddSuspected => "bulk_add_suspected",
+            Self::SiblingTurnOpen => "sibling_turn_open",
+            Self::PublishInFlight => "publish_in_flight",
+            Self::PendingCapture => "pending_capture",
+            Self::UpdateIncomplete => "update_incomplete",
+            Self::DiskFull => "disk_full",
+            Self::LargeFileHeld => "large_file_held",
+            Self::InvalidInput => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::Corrupt => "corrupt",
+            Self::Busy => "busy",
+            Self::Conflict => "conflict",
+            Self::Io => "io_error",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_code_is_unique_snake_case_and_matches_its_json() {
+        let mut seen = std::collections::BTreeSet::new();
+        for code in ErrorCode::ALL {
+            let text = code.as_str();
+            assert!(seen.insert(text), "{text} repeats");
+            assert!(text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{text}\""));
+        }
+    }
+}

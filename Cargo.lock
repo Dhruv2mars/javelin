@@ -1216,6 +1216,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-capture"
+version = "0.1.0"
+dependencies = [
+ "javelin-model",
+ "javelin-os",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "javelin-cli"
 version = "0.1.0"
 dependencies = [
@@ -1275,11 +1288,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-log"
+version = "0.1.0"
+dependencies = [
+ "javelin-model",
+ "javelin-os",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "javelin-machine"
+version = "0.1.0"
+dependencies = [
+ "javelin-model",
+ "javelin-os",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "javelin-merge"
 version = "0.1.0"
 dependencies = [
  "javelin",
  "tempfile",
+]
+
+[[package]]
+name = "javelin-model"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1332,6 +1379,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-os"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "javelin-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1339,6 +1394,19 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "javelin-sender"
+version = "0.1.0"
+dependencies = [
+ "javelin-model",
+ "javelin-os",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

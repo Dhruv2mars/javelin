@@ -1,0 +1,19 @@
+[package]
+name = "javelin-sender"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The machine's one on-demand worker and what it drains: the sender, its lock and start reasons, pending queue items, the OS retry job, and the node protocol behind a trait."
+
+[dependencies]
+javelin-model = { path = "../javelin-model" }
+javelin-os = { path = "../javelin-os" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
+[dev-dependencies]
+tempfile = "3.27.0"

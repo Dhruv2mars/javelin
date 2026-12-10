@@ -1,0 +1,19 @@
+[package]
+name = "javelin-machine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The machine side of Layers: layout, copy-on-write clones, the entry budget, adaptive limits, the trash queue, hibernation and sparse scope."
+
+[dependencies]
+javelin-model = { path = "../javelin-model" }
+javelin-os = { path = "../javelin-os" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
+
+[dev-dependencies]
+tempfile = "3.27.0"

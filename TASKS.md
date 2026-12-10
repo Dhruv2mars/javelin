@@ -3,6 +3,53 @@
 This file is the central hub's master checklist. A checked item requires evidence.
 Implementation threads own one PR each and keep their own checklist in their worktree.
 
+## VCS local core (feat/vcs-core, started 2026-12-10)
+
+The locked spec is `docs/architecture/vcs.md`; the node draft (`docs/architecture/node-draft.md`,
+sections 5 and 10) gives the local log's on-disk format. This push builds what does not depend
+on the node protocol, in new crates beside the existing code. The node is a mock behind a trait.
+A checked item names its evidence.
+
+Crates: `javelin-model` (IDs, chunking, prolly trees, versions, change lists; no I/O),
+`javelin-os` (full flush, atomic replace, file locks, boot and process identity), `javelin-log`
+(the local save log), `javelin-machine` (layout, clones, budget, limits, trash, hibernation,
+scope), `javelin-capture` (hooks, journals, scans, ignores, holds, guards), `javelin-sender`
+(the sender, queues, the OS retry job, the node trait and mock).
+
+Foundation (this branch):
+- [x] The three architecture documents under `docs/architecture/` (commit fd78476).
+- [x] Crate skeletons and shared types: `ContentId`, `RepoPath`, `Mode`, `LayerId`, `ActionId`,
+  `DeviceId`, `Position`, `ErrorCode`; `javelin-os`; the `ChangeSource` journal contract.
+  Evidence: 18 tests; clippy `-D warnings` on the workspace; `cargo check` for
+  x86_64-unknown-linux-gnu and x86_64-pc-windows-gnu.
+
+Wave 1 (one branch, worktree, subagent and trail each; all branch from the foundation):
+- [ ] 1. Model: chunking, prolly-tree folders, version records, change lists (`feat/vcs-model`).
+- [ ] 2. The local save log (`feat/vcs-log`).
+- [ ] 3a. Layers: layout, clone create, base copy and index, budget, adaptive limits (`feat/vcs-layers`).
+- [ ] 3b. Trash queue with the byte check, hibernation, sparse scope (`feat/vcs-trash`).
+- [ ] 4a. Capture: ignores, holds, guards, index and stat scan, save lock, hooks, checkpoints (`feat/vcs-capture`).
+- [ ] 4b. Change journals: FSEvents reader and cursors, the Linux fanotify watcher (`feat/vcs-journal`).
+- [ ] 5. Process model: sender, lock, queue items, OS retry job, node trait and mock (`feat/vcs-sender`).
+
+Wave 2 (after wave 1 is integrated here):
+- [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
+  the real scan.
+- [ ] Sender uploads from the logs; offline behaviour, unclean-start recovery, queued and frozen
+  Publish (area 6).
+- [ ] Agent interface: the JSON contract, status, doctor (area 7).
+- [ ] Linux verification on the Instabox VM (XFS reflink, fanotify, systemd path unit, kill tests).
+- [ ] Proof-gate probes under `tools/vcs-probes/`.
+
+Conflicts between the existing code and the locked spec (the spec wins):
+- Content IDs: `javelin::ObjectId::for_blob` hashes a kind tag plus the bytes; the spec names a
+  file by the plain SHA-256 of its bytes. `javelin_model::ContentId` is the plain hash.
+- Storage: the existing client keeps objects, Layers and checkpoints in SQLite
+  (`src/repository.rs`, `src/layer.rs`); the spec's Layer truth is base version plus an
+  append-only save log in segment files, and the hot save path never writes the local store.
+- Upload: the existing outbox (`src/outbox.rs`) uploads from the capturing command; the spec
+  has one on-demand sender per machine and the logs themselves as the queue.
+
 ## Direction of 2026-10-26
 
 `docs/direction.md` records the user's answers: two products (CLI and the javelin.codes
