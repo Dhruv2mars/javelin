@@ -14,11 +14,14 @@
 //! - [`release`], [`holds`]: holds for status and `javelin release`.
 
 pub mod base;
+pub mod checkpoint;
 pub mod hold;
+pub mod hook;
 pub mod ignore;
 pub mod index;
 pub mod journal;
 pub mod lock;
+pub mod scan;
 pub mod secret;
 pub mod sink;
 mod snapshot;
@@ -28,10 +31,12 @@ pub mod turn;
 use std::path::{Path, PathBuf};
 
 pub use base::{BaseEntry, BaseIndex, MemoryBase};
+pub use checkpoint::{Checkpoint, checkpoint, detach, finish_pending, needs_finisher};
 pub use hold::Hold;
 pub use ignore::{Action, IgnoreRules, Origin, Verdict};
 pub use index::LayerIndex;
 use javelin_model::{ErrorCode, RepoPath};
+pub use scan::{Guards, Layer, LayerDirs, Report, Settings, holds, release, scan_layer};
 pub use secret::{Allowlist, Finding, Fingerprint};
 pub use sink::{Change, MemorySink, SaveSink};
 pub use stat::Stat;
