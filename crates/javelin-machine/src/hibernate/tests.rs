@@ -92,6 +92,33 @@ fn hibernation_stashes_what_the_log_cannot_rebuild_and_reopen_restores_the_layer
 }
 
 #[test]
+fn a_layer_with_nothing_to_stash_hibernates_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    let (_, tracked) = layer_fixture();
+    let files: Vec<(&str, &str)> = tracked
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    write_tree(&layout.paths.folder, &files);
+    let outcome = hibernate(
+        &layout.paths,
+        &layout.trash,
+        &Rules::default(),
+        &mut quiet(&tracked),
+        POLICY,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, Outcome::Hibernated { ref stashed, .. } if stashed.is_empty()),
+        "{outcome:?}"
+    );
+    assert_eq!(layout.drain().retired.len(), 1);
+    reopen(&layout.paths, &layout.trash, &mut rebuild_from(&tracked)).unwrap();
+    assert_eq!(tree(&layout.paths.folder), tracked);
+}
+
+#[test]
 fn declared_warm_folders_and_disposable_python_environments_are_deleted() {
     let (_dir, layout, all, tracked) = fresh();
     write_tree(&layout.paths.folder, &[("web/dist-cache/x", "warm")]);

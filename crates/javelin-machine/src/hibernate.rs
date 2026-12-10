@@ -426,6 +426,8 @@ fn finish_hibernation(paths: &LayerPaths, trash: &Trash, intent: &Intent) -> io:
             &mut disposable,
             &mut stashed,
         )?;
+        // The stash exists for every hibernated Layer, even when nothing needed stashing.
+        fs::create_dir_all(&paths.stash)?;
         flush_dir(&paths.stash)?;
         // 7. Trash the rest, with the index the scan wrote.
         trashed = count_entries(&paths.aside)? + 1;
