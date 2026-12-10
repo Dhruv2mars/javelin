@@ -371,6 +371,11 @@ fn narrowed_away_files_go_through_the_trash_with_the_byte_check() {
     .unwrap();
     assert_eq!(listed(&scope), ["web"]);
     assert_eq!(recorded.into_inner(), Some(scope));
+    // api, api/x, three tracked files and the untracked one.
+    assert_eq!(
+        fixture.layout.trash.record(&item).unwrap().unwrap().entries,
+        6
+    );
     assert_eq!(
         tree(&fixture.layout.paths.folder),
         BTreeMap::from([("web/a.ts".to_string(), "a".to_string())])

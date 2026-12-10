@@ -9,6 +9,7 @@
 //! callers treat unknown as in use.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -35,6 +36,9 @@ pub struct Snapshot {
     unknown: Vec<u32>,
     ignored: usize,
     took: Duration,
+    /// Writers and writable mappings by device and inode, so the drainer's per-file question
+    /// costs one lookup however many files are open machine-wide.
+    by_file: HashMap<(u64, u64), FileUse>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +113,26 @@ impl Snapshot {
         let started = Instant::now();
         let mut snapshot = Self::default();
         imp::collect(&mut snapshot, policy)?;
+        for open in snapshot.open.iter().filter(|open| open.write) {
+            if let Some(id) = open.file {
+                snapshot
+                    .by_file
+                    .entry(id)
+                    .or_default()
+                    .writing
+                    .push(open.pid);
+            }
+        }
+        for mapped in &snapshot.mapped {
+            if let Some(id) = mapped.file {
+                snapshot
+                    .by_file
+                    .entry(id)
+                    .or_default()
+                    .mapped
+                    .push(mapped.pid);
+            }
+        }
         snapshot.took = started.elapsed();
         Ok(snapshot)
     }
@@ -167,21 +191,10 @@ impl Snapshot {
     /// Whether the file `meta` describes (from lstat) is open for writing or mapped writable,
     /// matched by device and inode so a renamed or hard-linked file is still found.
     pub fn file(&self, meta: &fs::Metadata) -> FileUse {
-        let id = file_id(meta);
-        let mut used = FileUse {
-            unknown: self.unknown.clone(),
-            ..FileUse::default()
-        };
-        for open in &self.open {
-            if open.write && open.file.is_some() && open.file == id {
-                used.writing.push(open.pid);
-            }
-        }
-        for mapped in &self.mapped {
-            if mapped.file.is_some() && mapped.file == id {
-                used.mapped.push(mapped.pid);
-            }
-        }
+        let mut used = file_id(meta)
+            .and_then(|id| self.by_file.get(&id).cloned())
+            .unwrap_or_default();
+        used.unknown = self.unknown.clone();
         used
     }
 }

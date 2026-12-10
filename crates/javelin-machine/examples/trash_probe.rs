@@ -207,6 +207,8 @@ mod probe {
         let root = base.join(format!("javelin-trash-probe-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
         let root = fs::canonicalize(&root).unwrap();
+        // Javelin's root is kept out of Spotlight; the probe's should be too.
+        fs::write(root.join(".metadata_never_index"), b"").unwrap();
 
         // The procs pass over every process.
         let mut passes = Vec::new();

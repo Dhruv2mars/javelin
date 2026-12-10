@@ -460,10 +460,20 @@ pub fn narrow(
     }
     let files = check.expected(remove)?;
     let to = current.narrowed(remove, children);
+    // The item is charged for everything it will hold, untracked files included.
+    let mut entries = 0;
+    for prefix in remove {
+        let path = target.folder.join(os_path(prefix));
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => entries += crate::trash::count_entries(&path)? + 1,
+            Ok(_) => entries += 1,
+            Err(_) => {}
+        }
+    }
     let item = trash.begin_file_set(FileSetItem {
         kind: ItemKind::Narrow,
         layer: Some(target.layer),
-        entries: files.len() as u64,
+        entries,
         source: target.folder.to_path_buf(),
         paths: remove.to_vec(),
         incoming: BTreeMap::new(),
