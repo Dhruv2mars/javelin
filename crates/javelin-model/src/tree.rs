@@ -289,7 +289,7 @@ impl<'s, S: NodeStore + ?Sized> Tree<'s, S> {
     pub fn list(&self, folder: NodeId) -> Result<Vec<(String, Entry)>> {
         let ctx = self.ctx();
         let mut items = Vec::new();
-        ctx.leaves(&*ctx.get(folder)?, &mut items)?;
+        ctx.leaves(&*ctx.get(folder)?, None, &mut items)?;
         Ok(items
             .into_iter()
             .filter_map(|item| item.as_entry().map(|entry| (item.name, entry)))
@@ -434,20 +434,20 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
     }
 
     /// The child node of an item above level 0, checked against what its parent says of it.
-    /// A child holds exactly the names after its preceding sibling's last name, up to its own:
-    /// without the lower bound, two hash-valid children could both hold one name.
-    fn child(&self, parent: &Node, index: usize) -> Result<Arc<Node>> {
+    /// A child holds exactly the names after `lower` (see `lower_bound`), up to its own:
+    /// without the lower bound, two hash-valid subtrees could both hold one name, and a lookup
+    /// and a listing would disagree. `lower` is the bound of `parent` itself.
+    fn child(&self, parent: &Node, index: usize, lower: Option<&str>) -> Result<Arc<Node>> {
         let item = &parent.items[index];
         let id = item.child().ok_or_else(|| {
             Error::Corrupt(format!("item {} above level 0 is an entry", item.name))
         })?;
         let child = self.get(id)?;
-        let after_sibling = index == 0
-            || child
-                .items
-                .first()
-                .is_some_and(|first| first.name > parent.items[index - 1].name);
-        if child.level + 1 != parent.level || child.last() != item.name || !after_sibling {
+        let after_lower = match (lower_bound(parent, index, lower), child.items.first()) {
+            (Some(bound), Some(first)) => first.name.as_str() > bound,
+            _ => true,
+        };
+        if child.level + 1 != parent.level || child.last() != item.name || !after_lower {
             return Err(Error::Corrupt(format!(
                 "tree node {id} does not match its parent"
             )));
@@ -624,6 +624,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
         after: bool,
     ) -> Result<Option<(Arc<Node>, bool)>> {
         let mut node = self.get(root)?;
+        let mut lower: Option<String> = None;
         let mut rightmost = true;
         while node.level > level {
             let index = node.items.partition_point(|item| {
@@ -639,7 +640,9 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
                 _ => node.items.len() - 1,
             };
             rightmost &= index + 1 == node.items.len();
-            node = self.child(&node, index)?;
+            let child = self.child(&node, index, lower.as_deref())?;
+            lower = lower_bound(&node, index, lower.as_deref()).map(str::to_owned);
+            node = child;
         }
         if node.level != level || (after && node.last() <= name) {
             return Ok(None);
@@ -688,7 +691,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             if node.level == 0 || node.items.len() > 1 {
                 return Ok(Some(root));
             }
-            self.child(&node, 0)?;
+            self.child(&node, 0, None)?;
             root = node.items[0].child().expect("checked by child()");
         }
     }
@@ -706,13 +709,14 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
     }
 
     /// All items of one folder in order.
-    fn leaves(&self, node: &Node, out: &mut Vec<Item>) -> Result<()> {
+    fn leaves(&self, node: &Node, lower: Option<&str>, out: &mut Vec<Item>) -> Result<()> {
         if node.level == 0 {
             out.extend(node.items.iter().cloned());
             return Ok(());
         }
         for index in 0..node.items.len() {
-            self.leaves(&*self.child(node, index)?, out)?;
+            let child = self.child(node, index, lower)?;
+            self.leaves(&child, lower_bound(node, index, lower), out)?;
         }
         Ok(())
     }
@@ -729,7 +733,7 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
         } else {
             self.folder(dir)?
         };
-        self.leaves(&node, &mut items)?;
+        self.leaves(&node, None, &mut items)?;
         for item in items {
             let path = joined(prefix, &item.name)?;
             match item.value {
@@ -780,36 +784,45 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
     /// runs of items, so they are dropped before expanding the highest remaining level, and a
     /// child is read only when its ID, which its parent holds, is not on the other side.
     fn diff_items(&self, from: Option<NodeId>, to: Option<NodeId>) -> Result<Vec<ItemDiff>> {
-        type Side = Vec<(NodeId, Arc<Node>)>;
+        /// A node, with the bound its names lie above (see `lower_bound`).
+        type Side = Vec<(NodeId, Arc<Node>, Option<String>)>;
         enum Slot {
-            Read(NodeId, Arc<Node>),
-            Unread(NodeId, Arc<Node>, usize),
+            Read(NodeId, Arc<Node>, Option<String>),
+            /// A child not read yet: its parent, its index there and the parent's bound.
+            Unread(NodeId, Arc<Node>, usize, Option<String>),
         }
         let slot_id = |slot: &Slot| match slot {
-            Slot::Read(id, _) | Slot::Unread(id, _, _) => *id,
+            Slot::Read(id, ..) | Slot::Unread(id, ..) => *id,
         };
         let load = |id: Option<NodeId>| -> Result<Side> {
-            id.map(|id| Ok((id, self.get(id)?))).into_iter().collect()
+            id.map(|id| Ok((id, self.get(id)?, None)))
+                .into_iter()
+                .collect()
         };
         let (mut a, mut b) = (load(from)?, load(to)?);
         loop {
-            drop_shared(&mut a, &mut b, |(id, _)| *id);
-            let level = a.iter().chain(&b).map(|(_, n)| n.level).max().unwrap_or(0);
+            drop_shared(&mut a, &mut b, |(id, ..)| *id);
+            let level = a
+                .iter()
+                .chain(&b)
+                .map(|(_, n, _)| n.level)
+                .max()
+                .unwrap_or(0);
             if level == 0 {
                 break;
             }
             let expand = |side: Side| -> Result<Vec<Slot>> {
                 let mut out = Vec::new();
-                for (id, node) in side {
+                for (id, node, lower) in side {
                     if node.level < level {
-                        out.push(Slot::Read(id, node));
+                        out.push(Slot::Read(id, node, lower));
                         continue;
                     }
                     for (index, item) in node.items.iter().enumerate() {
                         let child = item.child().ok_or_else(|| {
                             Error::Corrupt(format!("tree node {id} mixes entries and children"))
                         })?;
-                        out.push(Slot::Unread(child, node.clone(), index));
+                        out.push(Slot::Unread(child, node.clone(), index, lower.clone()));
                     }
                 }
                 Ok(out)
@@ -820,15 +833,19 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
                 slots
                     .into_iter()
                     .map(|slot| match slot {
-                        Slot::Read(id, node) => Ok((id, node)),
-                        Slot::Unread(id, parent, index) => Ok((id, self.child(&parent, index)?)),
+                        Slot::Read(id, node, lower) => Ok((id, node, lower)),
+                        Slot::Unread(id, parent, index, lower) => {
+                            let child = self.child(&parent, index, lower.as_deref())?;
+                            let lower = lower_bound(&parent, index, lower.as_deref());
+                            Ok((id, child, lower.map(str::to_owned)))
+                        }
                     })
                     .collect()
             };
             (a, b) = (read(sa)?, read(sb)?);
         }
-        let mut left = a.iter().flat_map(|(_, n)| n.items.iter()).peekable();
-        let mut right = b.iter().flat_map(|(_, n)| n.items.iter()).peekable();
+        let mut left = a.iter().flat_map(|(_, n, _)| n.items.iter()).peekable();
+        let mut right = b.iter().flat_map(|(_, n, _)| n.items.iter()).peekable();
         let mut out = Vec::new();
         loop {
             let (l, r) = match (left.peek(), right.peek()) {
@@ -844,6 +861,15 @@ impl<S: NodeStore + ?Sized> Ctx<'_, S> {
             }
         }
         Ok(out)
+    }
+}
+
+/// The exclusive lower bound of the names under `parent.items[index]`: the preceding sibling's
+/// name, or for the first child the bound `parent` itself has.
+fn lower_bound<'a>(parent: &'a Node, index: usize, lower: Option<&'a str>) -> Option<&'a str> {
+    match index {
+        0 => lower,
+        _ => Some(parent.items[index - 1].name.as_str()),
     }
 }
 

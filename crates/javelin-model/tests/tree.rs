@@ -487,6 +487,20 @@ fn children_with_overlapping_name_ranges_are_refused() {
         tree.lookup(root, &path("d")),
         Err(Error::Corrupt(_))
     ));
+    // The same overlap one level down: the right branch's own separator "d" is after "c", but
+    // its first leaf starts at "b". A first child inherits its parent's bound.
+    let branch = |last: &'static str, leaf| put(node(1, &[(0, last, leaf)]));
+    let deep = NodeId::from_bytes(put(node(
+        2,
+        &[(0, "c", branch("c", left)), (0, "d", branch("d", right))],
+    )));
+    assert!(matches!(tree.files(deep), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        tree.lookup(deep, &path("d")),
+        Err(Error::Corrupt(_))
+    ));
+    let sound = tree.build([(path("a"), file(1))]).unwrap();
+    assert!(matches!(tree.diff(sound, deep), Err(Error::Corrupt(_))));
 }
 
 #[test]
