@@ -292,6 +292,19 @@ fn a_write_in_a_layer_never_changes_the_base_or_a_sibling() {
     };
     let a = f.repo.create(options.clone(), &mut drain).unwrap().id;
     let b = f.repo.create(options, &mut drain).unwrap().id;
+    // A sparse sibling, on every tier.
+    let c = f
+        .repo
+        .create(
+            CreateOptions {
+                scope: self::scope(),
+                ..CreateOptions::default()
+            },
+            &mut drain,
+        )
+        .unwrap()
+        .id;
+    f.repo.materialize(&c, &mut drain).unwrap();
     f.repo.materialize(&a, &mut drain).unwrap();
     f.repo.materialize(&b, &mut drain).unwrap();
     let base = f
@@ -306,7 +319,13 @@ fn a_write_in_a_layer_never_changes_the_base_or_a_sibling() {
     fs::remove_file(work.join("pkg1/src/m0/file6.rs")).unwrap_or(());
     assert_eq!(tree_of(&base), before);
     assert_eq!(tree_of(&f.repo.work_dir(&b)), expected(&f.files, &scope));
+    assert_eq!(
+        tree_of(&f.repo.work_dir(&c)),
+        expected(&f.files, &self::scope())
+    );
     assert_eq!(fs::read(base.join("README.md")).unwrap(), b"readme v1");
+    // A Layer's root is writable even though the base copy's is not.
+    fs::write(f.repo.work_dir(&c).join("top.txt"), b"x").unwrap();
 }
 
 /// Physical location of a file's first byte, to prove two files share their data.
@@ -457,7 +476,7 @@ fn on_tmpfs_full_layers_are_refused_and_a_scope_is_a_reported_copy() {
 fn lazy_layers_register_and_materialize_nothing_until_first_use() {
     let f = fixture();
     let mut drain = Drain::new(&f.machine);
-    let scope = default_scope(&f.machine);
+    let scope = scope();
     let created = f
         .repo
         .create(
@@ -669,7 +688,9 @@ fn budget_exceeded_runs_the_pressure_order_then_names_the_layers_to_close() {
     let small = f.repo.create(options.clone(), &mut drain).unwrap();
     let big = f.repo.create(options.clone(), &mut drain).unwrap();
     // Make "big" the larger charge, then cap the budget just above what exists.
-    budget.recharge_layer(big.id, 5_000).unwrap();
+    budget
+        .recharge_layer(big.id, 5_000, f.repo.layout().layer(&big.id).dir())
+        .unwrap();
     let spare_dir = f.repo.layout().spares_dir().join("00000000000000000001-x");
     fs::create_dir(&spare_dir).unwrap();
     budget
@@ -777,6 +798,73 @@ fn trash_held_entries_are_waited_for_before_hibernating() {
             "wait_for_trash"
         ]
     );
+}
+
+#[test]
+fn after_a_restart_layer_and_spare_charges_are_recounted_from_records_and_folders() {
+    let f = fixture();
+    let mut drain = Drain::new(&f.machine);
+    let scope = default_scope(&f.machine);
+    let live = f
+        .repo
+        .create(
+            CreateOptions {
+                scope: scope.clone(),
+                ..CreateOptions::default()
+            },
+            &mut drain,
+        )
+        .unwrap();
+    f.repo.materialize(&live.id, &mut drain).unwrap();
+    let lazy = f
+        .repo
+        .create(
+            CreateOptions {
+                scope,
+                lazy: true,
+                ..CreateOptions::default()
+            },
+            &mut drain,
+        )
+        .unwrap();
+    f.repo.recover(&mut drain).unwrap();
+    let budget = f.machine.budget();
+    let gone = LayerId::generate().unwrap();
+    // A power loss dropped the live Layer's charge, kept one for a Layer that no longer
+    // exists, and the restart is a new boot.
+    budget
+        .update(|r| {
+            r.charges.remove(&layer_key(&live.id));
+            r.charges.insert(
+                layer_key(&gone),
+                crate::Charge {
+                    kind: ChargeKind::Layer,
+                    entries: 77,
+                    layer: Some(gone),
+                    path: Some(f.repo.layout().layer(&gone).dir().to_path_buf()),
+                },
+            );
+            r.charges.insert(
+                layer_key(&lazy.id),
+                crate::Charge {
+                    kind: ChargeKind::Layer,
+                    entries: 5,
+                    layer: Some(lazy.id),
+                    path: Some(f.repo.layout().layer(&lazy.id).dir().to_path_buf()),
+                },
+            );
+            r.recounted.insert("app".into(), "an earlier boot".into());
+            Ok(())
+        })
+        .unwrap();
+    f.repo.recover(&mut drain).unwrap();
+    let record = budget.record().unwrap();
+    let entries = f.repo.layer(&live.id).unwrap().entries;
+    assert_eq!(
+        record.charges.keys().collect::<Vec<_>>(),
+        [&layer_key(&live.id)]
+    );
+    assert_eq!(record.used(), entries);
 }
 
 // ---- Child processes -------------------------------------------------------------------
@@ -1114,7 +1202,7 @@ fn a_dead_reservers_layer_reservation_becomes_its_charge_only_if_its_record_exis
     let with = LayerId::generate().unwrap();
     let without = LayerId::generate().unwrap();
     budget
-        .update(true, |r| {
+        .update(|r| {
             for (id, path) in [
                 (with, record.clone()),
                 (without, f.root.join("absent.json")),

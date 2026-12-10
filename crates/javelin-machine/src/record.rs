@@ -117,6 +117,59 @@ impl LayerRecord {
         javelin_os::write_atomic(path, &bytes, true)?;
         Ok(())
     }
+
+    /// Writes a new Layer's first record whole and makes it survive power loss together
+    /// with the folders leading to it, which are new too (the Layer's folder; `folders`
+    /// names the ones above it). Each step is a plain fsync, and one full flush at the end
+    /// empties the drive's cache for all of them: on macOS a full flush is the expensive
+    /// part, and the create path pays it once.
+    pub fn write_new(&self, path: &Path, folders: &[&Path]) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        #[cfg(unix)]
+        {
+            use std::{io::Write, os::fd::AsRawFd};
+            let fsync = |file: &fs::File| {
+                // SAFETY: the descriptor is open for the call.
+                if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            };
+            let temp = path.with_extension(format!("json.new.{}", std::process::id()));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(&bytes)?;
+            fsync(&file)?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let mut last = fs::File::open(parent)?;
+            fsync(&last)?;
+            for folder in folders {
+                last = fs::File::open(folder)?;
+                fsync(&last)?;
+            }
+            javelin_os::full_flush(&last)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = folders;
+            javelin_os::write_atomic(path, &bytes, true)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the record whole without flushing. Only for a change that recovery redoes
+    /// if a power loss drops it: materializing to live once the folder is in place (a
+    /// materializing record whose folder exists is marked live again).
+    pub fn write_unflushed(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        javelin_os::write_atomic(path, &bytes, false)?;
+        Ok(())
+    }
 }
 
 /// The intent record of a create in progress. While it exists and its owner is alive, the
@@ -140,9 +193,13 @@ impl CreateIntent {
         }
     }
 
+    /// Written whole but not flushed. A kill keeps it (the OS holds the bytes); a power loss
+    /// may drop it, and then a Layer folder with no record and no intent is half-made and
+    /// recovery removes it anyway, so a flush here would buy nothing for its cost on the
+    /// create path.
     pub fn write(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-        javelin_os::write_atomic(path, &bytes, true)?;
+        javelin_os::write_atomic(path, &bytes, false)?;
         Ok(())
     }
 }

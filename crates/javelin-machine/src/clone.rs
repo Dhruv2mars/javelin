@@ -59,8 +59,9 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<CloneReport> {
 /// where the volume can, else copied, and the report says which. Prefixes absent from
 /// `src` are skipped: a scope may name paths the base doesn't hold yet.
 pub fn materialize_scope(src: &Path, dst: &Path, scope: &[RepoPath]) -> Result<CloneReport> {
+    // The root keeps default permissions: a base copy's root is read-only, a Layer's isn't.
     fs::create_dir(dst)?;
-    copy_dir_permissions(src, dst)?;
+    let mut parents = Vec::new();
     let mut walk = Walk::new(Mode::CloneOrCopy, Vec::new());
     let mut tried_whole = false;
     for prefix in outermost(scope) {
@@ -69,7 +70,7 @@ pub fn materialize_scope(src: &Path, dst: &Path, scope: &[RepoPath]) -> Result<C
         let Ok(meta) = fs::symlink_metadata(&from) else {
             continue;
         };
-        make_parents(src, dst, &prefix)?;
+        make_parents(dst, &prefix, &mut parents)?;
         if meta.is_dir() {
             if !walk.copying {
                 let mut reasons = Vec::new();
@@ -88,6 +89,11 @@ pub fn materialize_scope(src: &Path, dst: &Path, scope: &[RepoPath]) -> Result<C
         } else {
             walk.file(&from, &to)?;
         }
+    }
+    // Folder modes last, deepest first, so a read-only folder never blocks its children.
+    parents.sort_by_key(|p: &RepoPath| std::cmp::Reverse(p.components().count()));
+    for parent in parents {
+        copy_dir_permissions(&join(src, &parent), &join(dst, &parent))?;
     }
     Ok(walk.report())
 }
@@ -140,13 +146,14 @@ fn outermost(scope: &[RepoPath]) -> Vec<RepoPath> {
     out
 }
 
-/// Creates the folders above `prefix` in `dst`, with the modes they have in `src`.
-fn make_parents(src: &Path, dst: &Path, prefix: &RepoPath) -> io::Result<()> {
+/// Creates the folders above `prefix` in `dst` and notes them, so their modes are copied
+/// from `src` once everything below them exists.
+fn make_parents(dst: &Path, prefix: &RepoPath, made: &mut Vec<RepoPath>) -> io::Result<()> {
     for ancestor in prefix.ancestors() {
         let to = join(dst, &ancestor);
         if !to.exists() {
             fs::create_dir(&to)?;
-            copy_dir_permissions(&join(src, &ancestor), &to)?;
+            made.push(ancestor);
         }
     }
     Ok(())

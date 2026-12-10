@@ -104,9 +104,10 @@ pub(crate) fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn remove_file_durably(path: &Path) -> io::Result<()> {
+/// Removes an intent. Not flushed, like its write: see [`CreateIntent::write`].
+fn remove_intent(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => javelin_os::flush_dir(path.parent().unwrap_or(Path::new("."))),
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -193,9 +194,10 @@ impl Repo {
                 creator: owner.clone(),
                 created_ms: now_ms(),
             };
+            let layers_dir = self.repo.layers_dir();
             if options.lazy {
                 // Lazy Layers register and materialize nothing, so they hold no charge.
-                record.write(&paths.record())?;
+                record.write_new(&paths.record(), &[&layers_dir])?;
                 at(Step::Record);
                 return Ok(Created {
                     id,
@@ -204,7 +206,7 @@ impl Repo {
                 });
             }
             if !spares.is_empty() {
-                record.write(&paths.record())?;
+                record.write_new(&paths.record(), &[&layers_dir])?;
                 at(Step::Record);
             }
             for (i, name) in spares.iter().enumerate() {
@@ -221,10 +223,11 @@ impl Repo {
                         &spare_key(self.repo.name().as_str(), name),
                         id,
                         entries,
+                        paths.dir(),
                     )?;
                     at(Step::Charged);
                     record.state = LayerState::Live;
-                    record.write(&paths.record())?;
+                    record.write_unflushed(&paths.record())?;
                     return Ok(Created {
                         id,
                         record,
@@ -238,7 +241,7 @@ impl Repo {
                 .admit(&Request::layer(id, entries, &paths.record()), pressure)?;
             at(Step::Reserved);
             if spares.is_empty() {
-                record.write(&paths.record())?;
+                record.write_new(&paths.record(), &[&layers_dir])?;
                 at(Step::Record);
             }
             self.machine.budget().commit(&reserved)?;
@@ -251,7 +254,7 @@ impl Repo {
         })();
         match made {
             Ok(created) => {
-                remove_file_durably(&intent)?;
+                remove_intent(&intent)?;
                 at(Step::Returned);
                 Ok(created)
             }
@@ -260,7 +263,7 @@ impl Repo {
                 if paths.dir().exists() {
                     trash_folder(pressure, paths.dir(), None)?;
                 }
-                remove_file_durably(&intent)?;
+                remove_intent(&intent)?;
                 Err(error)
             }
         }
@@ -281,6 +284,8 @@ impl Repo {
     ) -> Result<Materialized> {
         let paths = self.repo.layer(id);
         self.check(paths.dir())?;
+        // The record is durable but its empty subfolders may not be, after a power loss.
+        fs::create_dir_all(paths.control_dir())?;
         let _materializer = FileLock::acquire(&paths.materialize_lock())?;
         let mut record = self.layer(id)?;
         match record.state {
@@ -312,7 +317,7 @@ impl Repo {
         if paths.work_dir().exists() {
             // A claimed spare, or a clone renamed into place by a materializer that died.
             record.state = LayerState::Live;
-            record.write(&paths.record())?;
+            record.write_unflushed(&paths.record())?;
             return Ok(Materialized {
                 id: *id,
                 clone: None,
@@ -338,7 +343,7 @@ impl Repo {
                 record.base = lease.version;
                 record.entries = self.scope_entries(lease.version, &record.scope)?;
                 record.write(&paths.record())?;
-                budget.recharge_layer(*id, record.entries)?;
+                budget.recharge_layer(*id, record.entries, paths.dir())?;
                 lease
             }
         };
@@ -355,7 +360,7 @@ impl Repo {
         javelin_os::flush_dir(paths.dir())?;
         at(Step::Renamed);
         record.state = LayerState::Live;
-        record.write(&paths.record())?;
+        record.write_unflushed(&paths.record())?;
         at(Step::Live);
         Ok(Materialized {
             id: *id,
@@ -370,6 +375,7 @@ impl Repo {
     /// nothing to do.
     pub fn recover(&self, pressure: &mut dyn Pressure) -> Result<Recovered> {
         let mut out = Recovered::default();
+        self.recount_after_restart()?;
         self.bases().recover(pressure)?;
         // Folders are listed before intents are read: a create writes its intent before its
         // folder, so a folder seen here whose intent is gone has a record.
@@ -401,14 +407,15 @@ impl Repo {
                             &spare_key(self.repo.name().as_str(), name),
                             record.id,
                             record.entries,
+                            paths.dir(),
                         )?;
                         record.state = LayerState::Live;
-                        record.write(&paths.record())?;
+                        record.write_unflushed(&paths.record())?;
                         out.finished.push(record.id);
                     }
                 }
             }
-            remove_file_durably(&path)?;
+            remove_intent(&path)?;
         }
         for id in ids {
             if live_intents.contains(&id) || out.removed.contains(&id) {
@@ -437,6 +444,38 @@ impl Repo {
         }
         self.recover_spares(pressure)?;
         Ok(out)
+    }
+}
+
+impl Repo {
+    /// Once per boot: the budget's writes aren't flushed, so after a restart this repo's
+    /// Layer and spare charges are recounted from their records and folders.
+    fn recount_after_restart(&self) -> Result<bool> {
+        let budget = self.machine.budget();
+        let boot = crate::record::current_boot();
+        if budget.record()?.recounted.get(self.repo.name().as_str()) == Some(&boot) {
+            return Ok(false);
+        }
+        let mut layers = Vec::new();
+        for record in self.layers()? {
+            let dir = self.repo.layer(&record.id).dir().to_path_buf();
+            layers.push((record, dir));
+        }
+        let mut spares = Vec::new();
+        if let Some(base) = self.bases().current()? {
+            let entries = self.bases().index(base)?.entries();
+            for name in self.spares(base)? {
+                let path = self.repo.spares_dir().join(&name);
+                spares.push((name, path, entries));
+            }
+        }
+        budget.recount_repo(
+            self.repo.name().as_str(),
+            &self.repo.layers_dir(),
+            &self.repo.spares_dir(),
+            &layers,
+            &spares,
+        )
     }
 }
 

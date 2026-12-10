@@ -6,6 +6,13 @@
 //! time and boot ID, plus a build's group leader and process group), and the next taker of
 //! the lock finds a dead owner's reservation stale and settles it by its rule, so a killed
 //! reserver never leaks headroom.
+//!
+//! The record is replaced whole under the lock but not flushed, so the lock stays short
+//! even while clones load the disk (a full flush there takes 10 ms or more, and every
+//! admission on the machine would queue behind it). A kill loses nothing, since the OS
+//! holds the bytes. After a restart, when a power loss may have dropped the last writes,
+//! each owner recounts what it charges: Layers and spare clones are recounted from their
+//! records and folders by [`crate::Repo::recover`].
 
 use std::{
     collections::BTreeMap,
@@ -113,6 +120,9 @@ pub struct BudgetRecord {
     pub charges: BTreeMap<String, Charge>,
     pub reservations: BTreeMap<u64, Reservation>,
     pub next_id: u64,
+    /// Per repo, the boot its charges were last recounted in.
+    #[serde(default)]
+    pub recounted: BTreeMap<String, String>,
 }
 
 impl BudgetRecord {
@@ -187,13 +197,14 @@ pub struct Request {
 
 impl Request {
     /// A Layer's scope. Stale, it becomes the Layer's charge only if its record was written.
+    /// The charge names the Layer's folder (the record's), so a recount finds it.
     pub fn layer(id: LayerId, entries: u64, record: &Path) -> Self {
         Self {
             entries,
             key: layer_key(&id),
             kind: ChargeKind::Layer,
             layer: Some(id),
-            path: None,
+            path: record.parent().map(Path::to_path_buf),
             leader: None,
             group: None,
             on_stale: StaleRule::ChargeIfExists {
@@ -235,17 +246,12 @@ impl Budget {
             layout: layout.clone(),
             volume: volume.clone(),
         };
-        budget.update(false, |_| Ok(()))?;
+        budget.update(|_| Ok(()))?;
         Ok(budget)
     }
 
     /// One read-modify-write under the budget lock. Stale reservations are settled first.
-    /// `durable` flushes the record before the lock is released.
-    pub(crate) fn update<R>(
-        &self,
-        durable: bool,
-        f: impl FnOnce(&mut BudgetRecord) -> Result<R>,
-    ) -> Result<R> {
+    pub(crate) fn update<R>(&self, f: impl FnOnce(&mut BudgetRecord) -> Result<R>) -> Result<R> {
         self.volume.check(&self.layout.machine_dir())?;
         let _lock = FileLock::acquire(&self.layout.budget_lock())?;
         let path = self.layout.budget_record();
@@ -260,7 +266,7 @@ impl Budget {
         let out = f(&mut record)?;
         if record != before || !path.exists() {
             let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
-            javelin_os::write_atomic(&path, &bytes, durable)?;
+            javelin_os::write_atomic(&path, &bytes, false)?;
         }
         Ok(out)
     }
@@ -276,12 +282,12 @@ impl Budget {
 
     /// The record now, with stale reservations settled.
     pub fn record(&self) -> Result<BudgetRecord> {
-        self.update(false, |record| Ok(record.clone()))
+        self.update(|record| Ok(record.clone()))
     }
 
     /// Sets this machine's total, measured or chosen by the owner.
     pub fn set_total(&self, total: u64) -> Result<()> {
-        self.update(true, |record| {
+        self.update(|record| {
             record.total = total;
             Ok(())
         })
@@ -294,7 +300,7 @@ impl Budget {
     ) -> Result<std::result::Result<Reserved, Shortfall>> {
         self.volume.require_space()?;
         let owner = Owner::current()?;
-        self.update(true, |record| {
+        self.update(|record| {
             if request.entries > record.available() {
                 return Ok(Err(Shortfall {
                     needed: request.entries,
@@ -420,7 +426,7 @@ impl Budget {
     /// Turns a reservation into the charge under its key, in one update. Idempotent: a
     /// reservation already settled into its charge is left as it is.
     pub fn commit(&self, reserved: &Reserved) -> Result<()> {
-        self.update(false, |record| {
+        self.update(|record| {
             if let Some(reservation) = record.reservations.remove(&reserved.id) {
                 record
                     .charges
@@ -436,19 +442,19 @@ impl Budget {
     }
 
     pub fn release(&self, reserved: &Reserved) -> Result<()> {
-        self.update(true, |record| {
+        self.update(|record| {
             record.reservations.remove(&reserved.id);
             Ok(())
         })
     }
 
     pub fn charged(&self, key: &str) -> Result<Option<Charge>> {
-        self.update(false, |record| Ok(record.charges.get(key).cloned()))
+        self.update(|record| Ok(record.charges.get(key).cloned()))
     }
 
     /// Adds or replaces a charge.
     pub fn charge(&self, key: &str, charge: Charge) -> Result<()> {
-        self.update(true, |record| {
+        self.update(|record| {
             record.charges.insert(key.to_owned(), charge);
             Ok(())
         })
@@ -456,7 +462,7 @@ impl Budget {
 
     /// Releases a charge (the trash drainer, once an item is unlinked).
     pub fn uncharge(&self, key: &str) -> Result<Option<Charge>> {
-        self.update(true, |record| Ok(record.charges.remove(key)))
+        self.update(|record| Ok(record.charges.remove(key)))
     }
 
     /// Moves a charge to a new key, kind and path in one update. Idempotent: when `from` is
@@ -468,7 +474,7 @@ impl Budget {
         kind: ChargeKind,
         path: Option<PathBuf>,
     ) -> Result<bool> {
-        self.update(true, |record| match record.charges.remove(from) {
+        self.update(|record| match record.charges.remove(from) {
             Some(mut charge) => {
                 charge.kind = kind;
                 charge.path = path;
@@ -479,9 +485,15 @@ impl Budget {
         })
     }
 
-    /// Moves a spare's charge onto a Layer that claimed it.
-    pub fn claim_spare_charge(&self, spare: &str, layer: LayerId, entries: u64) -> Result<()> {
-        self.update(true, |record| {
+    /// Moves a spare's charge onto a Layer that claimed it; `dir` is the Layer's folder.
+    pub fn claim_spare_charge(
+        &self,
+        spare: &str,
+        layer: LayerId,
+        entries: u64,
+        dir: &Path,
+    ) -> Result<()> {
+        self.update(|record| {
             let key = layer_key(&layer);
             if record.charges.remove(spare).is_some() || !record.charges.contains_key(&key) {
                 record.charges.insert(
@@ -490,7 +502,7 @@ impl Budget {
                         kind: ChargeKind::Layer,
                         entries,
                         layer: Some(layer),
-                        path: None,
+                        path: Some(dir.to_path_buf()),
                     },
                 );
             }
@@ -498,16 +510,90 @@ impl Budget {
         })
     }
 
-    /// Sets a Layer's charge to `entries` (its scope changed), adding it if missing.
-    pub fn recharge_layer(&self, layer: LayerId, entries: u64) -> Result<()> {
+    /// Sets a Layer's charge to `entries` (its scope changed), adding it if missing; `dir`
+    /// is the Layer's folder.
+    pub fn recharge_layer(&self, layer: LayerId, entries: u64, dir: &Path) -> Result<()> {
         self.charge(
             &layer_key(&layer),
             Charge {
                 kind: ChargeKind::Layer,
                 entries,
                 layer: Some(layer),
-                path: None,
+                path: Some(dir.to_path_buf()),
             },
         )
+    }
+
+    /// Brings one repo's Layer and spare charges in line with its records and folders, once
+    /// per boot (see the module docs). `layers` are the repo's Layer records with their
+    /// folders; `spares` its ready spare folders with their entry counts. Charges of Layers
+    /// whose record is gone are dropped, materializing and live Layers are charged their
+    /// entries, lazy ones nothing; hibernated and recovering Layers are left to their owners.
+    pub(crate) fn recount_repo(
+        &self,
+        repo: &str,
+        layers_dir: &Path,
+        spares_dir: &Path,
+        layers: &[(crate::LayerRecord, PathBuf)],
+        spares: &[(String, PathBuf, u64)],
+    ) -> Result<bool> {
+        let boot = crate::record::current_boot();
+        if boot.is_empty() {
+            return Ok(false);
+        }
+        self.update(|record| {
+            if record.recounted.get(repo) == Some(&boot) {
+                return Ok(false);
+            }
+            // Existence is checked now, under the lock, so a create that finished after
+            // `layers` was read keeps its charge.
+            record.charges.retain(|_, charge| {
+                let Some(path) = &charge.path else {
+                    return true;
+                };
+                match charge.kind {
+                    ChargeKind::Layer if path.starts_with(layers_dir) => {
+                        path.join("layer.json").exists()
+                    }
+                    ChargeKind::Spare if path.starts_with(spares_dir) => path.exists(),
+                    _ => true,
+                }
+            });
+            for (layer, dir) in layers {
+                let key = layer_key(&layer.id);
+                match layer.state {
+                    crate::LayerState::Materializing | crate::LayerState::Live => {
+                        record.charges.insert(
+                            key,
+                            Charge {
+                                kind: ChargeKind::Layer,
+                                entries: layer.entries,
+                                layer: Some(layer.id),
+                                path: Some(dir.clone()),
+                            },
+                        );
+                    }
+                    crate::LayerState::Lazy => {
+                        record.charges.remove(&key);
+                    }
+                    crate::LayerState::Hibernated | crate::LayerState::Recovering => {}
+                }
+            }
+            for (name, path, entries) in spares {
+                if path.exists() {
+                    record
+                        .charges
+                        .entry(spare_key(repo, name))
+                        .or_insert_with(|| Charge {
+                            kind: ChargeKind::Spare,
+                            entries: *entries,
+                            layer: None,
+                            path: Some(path.clone()),
+                        });
+                }
+            }
+            record.recounted.insert(repo.to_owned(), boot.clone());
+            Ok(true)
+        })
     }
 }
