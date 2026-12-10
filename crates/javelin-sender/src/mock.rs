@@ -278,6 +278,7 @@ impl MockNode {
         &self,
         kind: Option<CallKind>,
         layers: &[LayerId],
+        receipt: Option<&[u8]>,
         apply: impl FnOnce(&mut State) -> Result<T, NodeError>,
     ) -> Result<T, NodeError> {
         let storage =
@@ -291,7 +292,13 @@ impl MockNode {
                 } else {
                     None
                 };
-                ((state.faults.clone(), hold), fires)
+                // A request that reaches the node is recorded on arrival, before any hold, so
+                // a caller killed mid-call still leaves its bytes for a test to compare.
+                let arrived = receipt.is_some() && !state.faults.unreachable;
+                if let Some(bytes) = receipt.filter(|_| arrived) {
+                    state.received_publishes.push(Bytes(bytes.to_vec()));
+                }
+                ((state.faults.clone(), hold), fires || arrived)
             })
             .map_err(storage)?;
         if faults.delay_ms > 0 {
@@ -632,7 +639,6 @@ impl State {
         device: DeviceId,
         frozen: &FrozenRequest,
     ) -> Result<PublishOutcome, NodeError> {
-        self.received_publishes.push(Bytes(frozen.bytes.clone()));
         let request = frozen
             .request()
             .map_err(|error| NodeError::refused(ErrorCode::InvalidInput.as_str(), error))?;
@@ -797,12 +803,14 @@ impl Node for MockNode {
         device: DeviceId,
         layer: LayerId,
     ) -> Result<Registered, NodeError> {
-        self.call(None, &[], |state| state.register(call, device, layer))
+        self.call(None, &[], None, |state| state.register(call, device, layer))
     }
 
     fn upload_batch(&self, batch: &Batch) -> Result<BatchResult, NodeError> {
         let layers: Vec<LayerId> = batch.layers.iter().map(|part| part.layer).collect();
-        self.call(Some(CallKind::Batch), &layers, |state| state.batch(batch))
+        self.call(Some(CallKind::Batch), &layers, None, |state| {
+            state.batch(batch)
+        })
     }
 
     fn missing_chunks(
@@ -810,7 +818,7 @@ impl Node for MockNode {
         _device: DeviceId,
         ids: &[ContentId],
     ) -> Result<Vec<ContentId>, NodeError> {
-        self.call(None, &[], |state| {
+        self.call(None, &[], None, |state| {
             Ok(ids
                 .iter()
                 .filter(|id| !state.chunks.contains_key(id))
@@ -825,15 +833,19 @@ impl Node for MockNode {
         device: DeviceId,
         chunks: &[Chunk],
     ) -> Result<(), NodeError> {
-        self.call(None, &[], |state| state.store_chunks(call, device, chunks))
+        self.call(None, &[], None, |state| {
+            state.store_chunks(call, device, chunks)
+        })
     }
 
     fn layer_tail(&self, layer: LayerId) -> Result<Tail, NodeError> {
-        self.call(None, &[], |state| Ok(tail_of(state.layers.get(&layer))))
+        self.call(None, &[], None, |state| {
+            Ok(tail_of(state.layers.get(&layer)))
+        })
     }
 
     fn checkpoints(&self, layer: LayerId) -> Result<Vec<CheckpointMark>, NodeError> {
-        self.call(None, &[], |state| {
+        self.call(None, &[], None, |state| {
             Ok(state.layers.get(&layer).map_or_else(Vec::new, |layer| {
                 layer
                     .frames
@@ -854,20 +866,23 @@ impl Node for MockNode {
         device: DeviceId,
         request: &FrozenRequest,
     ) -> Result<PublishOutcome, NodeError> {
-        self.call(Some(CallKind::Publish), &[], |state| {
-            state.publish(device, request)
-        })
+        self.call(
+            Some(CallKind::Publish),
+            &[],
+            Some(&request.bytes),
+            |state| state.publish(device, request),
+        )
     }
 
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
-        self.call(None, &[], |state| state.resolve(action))
+        self.call(None, &[], None, |state| state.resolve(action))
     }
 
     fn upload_suffix(&self, upload: &SuffixUpload) -> Result<(), NodeError> {
-        self.call(None, &[], |state| state.suffix(upload))
+        self.call(None, &[], None, |state| state.suffix(upload))
     }
 
     fn seal_suffix(&self, seal: &Seal) -> Result<SealOutcome, NodeError> {
-        self.call(None, &[], |state| state.seal(seal))
+        self.call(None, &[], None, |state| state.seal(seal))
     }
 }

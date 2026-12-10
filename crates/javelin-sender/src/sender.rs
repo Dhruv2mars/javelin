@@ -8,7 +8,7 @@
 //! Uploads run on worker threads, at most one per Layer at a time.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::PathBuf,
@@ -152,8 +152,9 @@ pub struct Sender {
     parts: Parts,
     settings: Settings,
     jobs: Vec<Box<dyn Job>>,
-    uploading: BTreeSet<LayerId>,
-    publishing: BTreeSet<LayerId>,
+    /// Layers with an upload or Publish in flight, and their repo.
+    uploading: BTreeMap<LayerId, String>,
+    publishing: BTreeMap<LayerId, String>,
     running: usize,
     repos: BTreeMap<String, Backoff>,
     next_window: Duration,
@@ -174,8 +175,8 @@ impl Sender {
             parts,
             settings,
             jobs,
-            uploading: BTreeSet::new(),
-            publishing: BTreeSet::new(),
+            uploading: BTreeMap::new(),
+            publishing: BTreeMap::new(),
             running: 0,
             repos: BTreeMap::new(),
             done_tx,
@@ -186,7 +187,7 @@ impl Sender {
 
     /// Layers with an upload in flight now.
     pub fn uploading(&self) -> Vec<LayerId> {
-        self.uploading.iter().copied().collect()
+        self.uploading.keys().copied().collect()
     }
 
     /// Job calls that failed. A failing job never stops the sender.
@@ -254,13 +255,14 @@ impl Sender {
             self.next_window += self.settings.window;
         }
         let items = self.shared.queue.list()?;
+        // Sendable network work exists, and some of it is for a node not known to be down.
         let mut network = false;
         let mut reachable = false;
         let mut due: BTreeMap<String, (Arc<dyn Node>, Vec<LayerId>)> = BTreeMap::new();
         for item in &items.layers {
-            if self.uploading.contains(&item.layer) {
+            if let Some(repo) = self.uploading.get(&item.layer) {
                 network = true;
-                reachable = true;
+                reachable |= !self.repos.get(repo).is_some_and(|s| s.unreachable);
                 continue;
             }
             let Some(positions) = self.shared.logs.positions(item.layer)? else {
@@ -283,10 +285,13 @@ impl Sender {
             if now < state.next_at {
                 continue;
             }
+            // Saves wait for the window; a checkpoint's request, a Layer create with nothing
+            // saved yet, and a retry whose backoff has run out go at once.
             let send_now = item
                 .send_now
                 .is_some_and(|through| through > positions.acknowledged);
-            if window_due || send_now || unregistered {
+            let register_only = unregistered && positions.tail == Position::ZERO;
+            if window_due || send_now || register_only || state.attempts > 0 {
                 due.entry(route.repo)
                     .or_insert_with(|| (route.node, Vec::new()))
                     .1
@@ -300,9 +305,9 @@ impl Sender {
             self.spawn_upload(repo, node, layers);
         }
         for &layer in &items.publishes {
-            if self.publishing.contains(&layer) {
+            if let Some(repo) = self.publishing.get(&layer) {
                 network = true;
-                reachable = true;
+                reachable |= !self.repos.get(repo).is_some_and(|s| s.unreachable);
                 continue;
             }
             let Some(item) = self.shared.queue.read_publish(layer)? else {
@@ -324,15 +329,14 @@ impl Sender {
             network = true;
             let state = self.repos.get(&route.repo).copied().unwrap_or_default();
             reachable |= !state.unreachable;
-            if now < state.next_at || self.uploading.contains(&layer) {
+            if now < state.next_at || self.uploading.contains_key(&layer) {
                 continue;
             }
             // Logs first: a queued Publish goes once its own log is on the node.
-            match self.shared.publish_ready(layer, request.checkpoint)? {
-                Ready::Now if self.running < self.settings.max_concurrent_uploads => {
-                    self.spawn_publish(route.repo, route.node, layer);
-                }
-                _ => {}
+            if let Ready::Now = self.shared.publish_ready(layer, request.checkpoint)?
+                && self.running < self.settings.max_concurrent_uploads
+            {
+                self.spawn_publish(route.repo, route.node, layer);
             }
         }
         let context = JobContext {
@@ -352,19 +356,24 @@ impl Sender {
                 Err(_) => self.job_errors += 1,
             }
         }
-        let network_counts = network && (reachable || !self.settings.retry_job_installed);
-        if job_work || self.running > 0 || network_counts {
+        // Unsent network work to a node that is down is no reason to stay when the OS retry
+        // job will send it; retries to it while alive don't extend the sender's life either.
+        if job_work || (network && (reachable || !self.settings.retry_job_installed)) {
             self.last_reason = now;
         }
         let exit_at = self.last_reason + self.settings.idle_exit;
-        if now >= exit_at {
-            return Ok(Step::Exit);
-        }
-        let mut wake = self.next_window.min(exit_at);
+        let mut wake = self.next_window.min(exit_at.max(now));
         for state in self.repos.values() {
             if state.next_at > now {
                 wake = wake.min(state.next_at);
             }
+        }
+        if now >= exit_at {
+            // Nothing is lost by exiting mid-upload, but finishing it first saves a resend.
+            if self.running == 0 {
+                return Ok(Step::Exit);
+            }
+            wake = self.next_window;
         }
         Ok(Step::Sleep(wake))
     }
@@ -399,7 +408,7 @@ impl Sender {
 
     fn spawn_upload(&mut self, repo: String, node: Arc<dyn Node>, layers: Vec<LayerId>) {
         layers.iter().for_each(|layer| {
-            self.uploading.insert(*layer);
+            self.uploading.insert(*layer, repo.clone());
         });
         self.running += 1;
         let shared = self.shared.clone();
@@ -417,7 +426,7 @@ impl Sender {
     }
 
     fn spawn_publish(&mut self, repo: String, node: Arc<dyn Node>, layer: LayerId) {
-        self.publishing.insert(layer);
+        self.publishing.insert(layer, repo.clone());
         self.running += 1;
         let shared = self.shared.clone();
         let tx = self.done_tx.clone();
