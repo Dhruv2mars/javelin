@@ -1,0 +1,59 @@
+kernel 6.18.60-instabox cpus 4 mem 7G
+loop /dev/loop0 dio=1
+idle_xfs n=100 p50_ms=0.58 p99_ms=0.84 max_ms=0.84
+idle_ext4 n=100 p50_ms=0.41 p99_ms=0.56 max_ms=0.56
+time mktree_xfs s=1.166
+time mktree_ext4 s=1.113
+scan warm_xfs /mnt/jv/base entries=110526 ms=112
+scan warm_ext4 /data/jvbench/ext4base entries=110526 ms=120
+scan warm_xfs /mnt/jv/base entries=110526 ms=104
+scan warm_ext4 /data/jvbench/ext4base entries=110526 ms=109
+scan cold_xfs /mnt/jv/base entries=110526 ms=382
+scan cold_ext4 /data/jvbench/ext4base entries=110526 ms=805
+time clone_reflink_L1 s=2.623
+time clone_reflink_L2 s=2.266
+time clone_reflink_L3 s=2.207
+time clone_reflink_L4 s=2.240
+time clone_reflink_L5 s=2.248
+time clone_reflink_L6 s=2.258
+time clone_reflink_L7 s=2.235
+time clone_reflink_L8 s=2.239
+during_seq_clones n=168 p50_ms=9.66 p99_ms=15.12 max_ms=16.63
+time parallel4_clones s=4.854612025
+during_4_parallel_clones n=39 p50_ms=26.75 p99_ms=41.37 max_ms=41.37
+xfs_used_after_12_clones  1.3G inodes 
+time ext4_full_copy s=5.294
+during_ext4_fullcopy n=52 p50_ms=2.06 p99_ms=6.14 max_ms=6.14
+scan par_cold /mnt/jv/L1 entries=110526 ms=715
+scan par_cold /mnt/jv/L4 entries=110526 ms=719
+scan par_cold /mnt/jv/L2 entries=110526 ms=734
+scan par_cold /mnt/jv/L3 entries=110526 ms=742
+time parallel4_cold_scans s=.744772215
+scan par_warm /mnt/jv/L1 entries=110526 ms=167
+scan par_warm /mnt/jv/L2 entries=110526 ms=183
+scan par_warm /mnt/jv/L4 entries=110526 ms=206
+scan par_warm /mnt/jv/L3 entries=110526 ms=262
+scan par_warm /mnt/jv/L8 entries=110526 ms=720
+scan par_warm /mnt/jv/L7 entries=110526 ms=759
+scan par_warm /mnt/jv/L6 entries=110526 ms=775
+scan par_warm /mnt/jv/L5 entries=110526 ms=778
+time parallel8_warm_scans s=.783798110
+handles dirs=10526 handle_bytes_total=126312 fails=0 ms=119
+time miss_writer_u0 s=0.419
+during_watch_churn_u0 n=118 p50_ms=6.13 p99_ms=31.62 max_ms=34.66
+fanotify unlimited=0 events=533447 overflow=0 sentinels=10000 misses=0 noname=0 wall_s=13.7 cpu_s=1.11 maxrss_kb=2416
+time miss_writer_u1 s=0.252
+during_watch_churn_u1 n=45 p50_ms=8.89 p99_ms=55.53 max_ms=55.53
+fanotify unlimited=1 events=524515 overflow=0 sentinels=10000 misses=0 noname=0 wall_s=5.9 cpu_s=0.71 maxrss_kb=2580
+time miss_writer_quiet s=0.288
+quiet_fanotify unlimited=0 events=37822 overflow=0 sentinels=10000 misses=0 noname=0 wall_s=2.3 cpu_s=0.04 maxrss_kb=2528
+time parallel8_rm s=13.660674660
+during_parallel8_rm n=116 p50_ms=21.31 p99_ms=28.61 max_ms=33.51
+time queued8_rm s=12.734518457
+during_queued_rm n=110 p50_ms=16.14 p99_ms=40.79 max_ms=84.37
+maps procs=664 lines=13409 rw_shared=300 ms=8.3
+maps procs=664 lines=13409 rw_shared=300 ms=7.7
+maps procs=664 lines=13409 rw_shared=300 ms=6.8
+maps procs=664 lines=13409 rw_shared=300 ms=6.7
+maps procs=664 lines=13409 rw_shared=300 ms=6.3
+DONE
