@@ -8,8 +8,9 @@ use crate::{
     Error, OpenReport, Result,
     disk::{Disk, DiskFile, Guard, RealDisk},
     format::{
-        self, BodyRef, Checkpoint, ChunkRef, FRAME_OVERHEAD, Footer, Hint, Kind, MAX_PAYLOAD,
-        StateHash,
+        self, BodyRef, Checkpoint, ChunkRef, FRAME_OVERHEAD, Kind, MAX_PAYLOAD, StateHash,
+        segment::{self, Footer},
+        sidecar::{self, Hint},
     },
     read::read_api,
     store::{self, HEADER, HINT_NAME, OpenSeg, Seg, SegState, Store, seg_name},
@@ -397,7 +398,7 @@ impl Log {
                 SegState::Sealed(_) => true,
                 SegState::Open(open) => {
                     let footer =
-                        format::footer_len(open.records(seg.first) + 1, open.chunk_count + 1);
+                        segment::footer_len(open.records(seg.first) + 1, open.chunk_count + 1);
                     open.end > HEADER
                         && open.end + (frame_len + footer) as u64
                             > u64::from(self.options.segment_bytes)
@@ -431,7 +432,7 @@ impl Log {
         };
         let path = self.store.dir.join(seg_name(next, part));
         let file = self.store.disk.create_new(&path)?;
-        file.write_all_at(&format::segment_header(next, part), 0)?;
+        file.write_all_at(&segment::segment_header(next, part), 0)?;
         self.store.disk.flush_dir(&self.store.dir)?;
         if first_segment
             && let Some(parent) = self
@@ -470,7 +471,7 @@ impl Log {
             segment_crc: store::checksum(&*file, open.end)?,
             start: open.end,
         };
-        file.write_all_at(&format::encode_footer(&footer), open.end)?;
+        file.write_all_at(&segment::encode_footer(&footer), open.end)?;
         file.full_flush()?;
         self.store.segs[i].state = SegState::Sealed(Some(footer));
         Ok(())
@@ -505,7 +506,7 @@ impl Log {
                 .ok();
         }
         if let Some(file) = &self.hint
-            && file.write_all_at(&format::encode_hint(&hint), 0).is_err()
+            && file.write_all_at(&sidecar::encode_hint(&hint), 0).is_err()
         {
             self.hint = None;
         }

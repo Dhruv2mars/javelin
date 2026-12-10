@@ -10,7 +10,7 @@ use javelin_model::{ContentId, Mode, Position, RepoPath};
 
 use crate::{
     Error, Result,
-    format::{self, Body, Kind, Record},
+    format::{self, Body, Kind, Record, segment},
     store::{self, Cursor, HEADER, SegState, Step, Store},
 };
 
@@ -276,10 +276,10 @@ impl Store {
             next = self.segs[i].first;
             let file = self.file(i)?;
             let len = file.len()?;
-            let mut header = [0; format::SEGMENT_HEADER];
+            let mut header = [0; segment::SEGMENT_HEADER];
             if len < HEADER
                 || file.read_exact_at(&mut header, 0).is_err()
-                || format::parse_segment_header(&header)
+                || segment::parse_segment_header(&header)
                     != Some((self.segs[i].first, self.segs[i].part))
             {
                 report.problems.push(problem("bad segment header".into()));

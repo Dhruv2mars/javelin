@@ -15,8 +15,9 @@ use crate::{
     Cut, Error, Result,
     disk::{Disk, DiskFile},
     format::{
-        self, FRAME_HEADER, FRAME_OVERHEAD, Footer, Head, Hint, Kind, Record, SEGMENT_HEADER,
-        TRAILER,
+        self, FRAME_HEADER, FRAME_OVERHEAD, Head, Kind, Record,
+        segment::{self, Footer, SEGMENT_HEADER, TRAILER},
+        sidecar::{self, Hint},
     },
 };
 
@@ -243,12 +244,12 @@ pub(crate) fn read_footer(file: &dyn DiskFile, len: u64) -> io::Result<Option<Fo
     }
     let mut trailer = [0; TRAILER];
     file.read_exact_at(&mut trailer, len - TRAILER as u64)?;
-    let Some((start, body_len, body_crc)) = format::parse_trailer(&trailer, len) else {
+    let Some((start, body_len, body_crc)) = segment::parse_trailer(&trailer, len) else {
         return Ok(None);
     };
     let mut body = vec![0; body_len];
     file.read_exact_at(&mut body, start)?;
-    Ok(format::decode_footer(&body, body_crc, start))
+    Ok(segment::decode_footer(&body, body_crc, start))
 }
 
 /// The summary at the start of a footer, without reading the rest of it.
@@ -258,12 +259,12 @@ pub(crate) fn read_summary(file: &dyn DiskFile, len: u64) -> io::Result<Option<[
     }
     let mut trailer = [0; TRAILER];
     file.read_exact_at(&mut trailer, len - TRAILER as u64)?;
-    let Some((start, _, _)) = format::parse_trailer(&trailer, len) else {
+    let Some((start, _, _)) = segment::parse_trailer(&trailer, len) else {
         return Ok(None);
     };
-    let mut summary = [0; format::FOOTER_SUMMARY];
+    let mut summary = [0; segment::FOOTER_SUMMARY];
     file.read_exact_at(&mut summary, start)?;
-    Ok(format::decode_summary(&summary))
+    Ok(segment::decode_summary(&summary))
 }
 
 /// CRC32C of a file's bytes before `end`.
@@ -312,9 +313,9 @@ fn short(error: io::Error, path: &Path, offset: u64) -> Error {
 
 pub(crate) fn read_hint(disk: &dyn Disk, dir: &Path) -> Option<Hint> {
     let file = disk.open(&dir.join(HINT_NAME), false).ok()?;
-    let mut bytes = [0; format::HINT_LEN];
+    let mut bytes = [0; sidecar::HINT_LEN];
     file.read_exact_at(&mut bytes, 0).ok()?;
-    format::decode_hint(&bytes)
+    sidecar::decode_hint(&bytes)
 }
 
 /// True when the hint's checkpoint frame is where it says, whole and checksummed.
@@ -432,7 +433,7 @@ impl Store {
             let mut header = [0; SEGMENT_HEADER];
             let header_ok = len >= HEADER && {
                 file.read_exact_at(&mut header, 0)?;
-                format::parse_segment_header(&header) == Some((first, part))
+                segment::parse_segment_header(&header) == Some((first, part))
             };
             if !header_ok {
                 // A segment's header lands before any of its records, and a checkpoint in the

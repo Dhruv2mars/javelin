@@ -12,7 +12,11 @@ use javelin_model::{ContentId, Position, RepoPath};
 use crate::{
     Error, Log, Result,
     disk::DiskFile,
-    format::{self, Body, BodyRef, Footer, Kind, Record},
+    format::{
+        self, Body, BodyRef, Kind, Record,
+        segment::{self, Footer},
+        sidecar,
+    },
     log::{INTENT_NAME, NEW_SUFFIX},
     store::{self, Cursor, HEADER, SegState, Step},
 };
@@ -191,7 +195,7 @@ impl Log {
             .map(|&i| self.store().segs[i].first)
             .collect();
         let file = disk.create_new(&intent)?;
-        file.write_all_at(&format::encode_intent(&firsts), 0)?;
+        file.write_all_at(&sidecar::encode_intent(&firsts), 0)?;
         file.full_flush()?;
         disk.flush_dir(&dir)?;
 
@@ -237,7 +241,7 @@ impl Log {
             buf: Vec::new(),
             crc: 0,
         };
-        let mut header = [0; format::SEGMENT_HEADER];
+        let mut header = [0; segment::SEGMENT_HEADER];
         file.read_exact_at(&mut header, 0)?;
         let mut old_crc = format::crc(&header);
         writer.put(&header, true)?;
@@ -304,7 +308,7 @@ impl Log {
             start: writer.at(),
             ..footer
         };
-        writer.put(&format::encode_footer(&new_footer), false)?;
+        writer.put(&segment::encode_footer(&new_footer), false)?;
         writer.drain()?;
         out.full_flush()?;
         disk.rename(&temp, &path)?;

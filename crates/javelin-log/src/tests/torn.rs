@@ -3,7 +3,10 @@ use javelin_model::Position;
 use super::*;
 use crate::{
     Error, Kind,
-    format::{self, SEGMENT_HEADER},
+    format::{
+        self,
+        segment::{self, SEGMENT_HEADER},
+    },
     store::{CUT_DIR, HINT_NAME, seg_name},
 };
 
@@ -181,7 +184,7 @@ fn a_damaged_footer_is_reported_and_never_cut() {
     // The offsets table of an early segment: open never reads it, a read does.
     let early = segments[0].clone();
     let mut bad = sim.read_file(&early).unwrap();
-    let at = bad.len() - format::TRAILER - 12;
+    let at = bad.len() - segment::TRAILER - 12;
     bad[at] ^= 1;
     sim.put_file(&early, &bad);
     let (mut log, report) = open(&sim, small());
@@ -210,7 +213,7 @@ fn a_last_segment_whose_header_never_landed_is_set_aside() {
     let (sim, records) = segmented();
     let tail = records.last().unwrap().0;
     let next = dir().join(seg_name(tail.next(), 0));
-    let header = format::segment_header(tail.next(), 0);
+    let header = segment::segment_header(tail.next(), 0);
     sim.put_file(&next, &header[..10]);
     let (mut log, report) = open(&sim, small());
     assert_eq!(report.set_aside, std::slice::from_ref(&next));

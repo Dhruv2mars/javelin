@@ -8,7 +8,7 @@ use javelin_model::Position;
 use crate::{
     Result,
     disk::{Disk, RealDisk},
-    format,
+    format::sidecar,
 };
 
 pub(crate) const UPLOADED_NAME: &str = "uploaded";
@@ -37,13 +37,13 @@ pub(crate) fn read(disk: &dyn Disk, dir: &Path) -> Result<Position> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Position::ZERO),
         Err(error) => return Err(error.into()),
     };
-    let mut bytes = [0; format::UPLOADED_LEN];
+    let mut bytes = [0; sidecar::UPLOADED_LEN];
     if file.len()? != bytes.len() as u64 {
         return Ok(Position::ZERO);
     }
     file.read_exact_at(&mut bytes, 0)?;
     // A damaged sidecar reads as nothing acknowledged, which keeps every byte.
-    Ok(format::decode_uploaded(&bytes).unwrap_or(Position::ZERO))
+    Ok(sidecar::decode_uploaded(&bytes).unwrap_or(Position::ZERO))
 }
 
 pub(crate) fn set(disk: &dyn Disk, dir: &Path, position: Position) -> Result<Position> {
@@ -58,7 +58,7 @@ pub(crate) fn set(disk: &dyn Disk, dir: &Path, position: Position) -> Result<Pos
         _ => {}
     }
     let file = disk.create_new(&temp)?;
-    file.write_all_at(&format::encode_uploaded(position), 0)?;
+    file.write_all_at(&sidecar::encode_uploaded(position), 0)?;
     disk.rename(&temp, &dir.join(UPLOADED_NAME))?;
     Ok(position)
 }
