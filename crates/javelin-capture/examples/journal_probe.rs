@@ -17,6 +17,7 @@ fn percentile(sorted: &[Duration], p: f64) -> f64 {
     sorted[index].as_secs_f64() * 1000.0
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn arg(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -30,7 +31,13 @@ fn mapped_pass() {
     let mut wall = Vec::new();
     let mut last = None;
     for _ in 0..20 {
-        let pass = javelin_capture::mapped::pass(&[dir.path().to_path_buf()]).unwrap();
+        let pass = match javelin_capture::mapped::pass(&[dir.path().to_path_buf()]) {
+            Ok(pass) => pass,
+            Err(error) => {
+                println!("mapped_pass supported=0 reason={:?}", error.to_string());
+                return;
+            }
+        };
         cpu.push(pass.cpu);
         wall.push(pass.wall);
         last = Some(pass.counts);
