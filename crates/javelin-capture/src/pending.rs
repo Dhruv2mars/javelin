@@ -251,6 +251,13 @@ fn ends_torn(file: &mut File) -> io::Result<bool> {
 /// line. A missing file reads as empty. Lines that are not records (a torn line that a later
 /// appender ended) are skipped.
 pub fn read_from(path: &Path, offset: u64) -> io::Result<(Vec<Record>, u64)> {
+    let (records, end) = read_from_with_ends(path, offset)?;
+    Ok((records.into_iter().map(|(record, _)| record).collect(), end))
+}
+
+/// Like [read_from], with each record's end offset: where a reader that stops after it
+/// resumes.
+pub fn read_from_with_ends(path: &Path, offset: u64) -> io::Result<(Vec<(Record, u64)>, u64)> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), offset)),
@@ -259,12 +266,16 @@ pub fn read_from(path: &Path, offset: u64) -> io::Result<(Vec<Record>, u64)> {
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let complete = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let records = bytes[..complete]
-        .split(|&b| b == b'\n')
-        .filter_map(decode)
-        .collect();
-    Ok((records, offset + complete as u64))
+    let mut records = Vec::new();
+    let mut start = 0;
+    while let Some(len) = bytes[start..].iter().position(|&b| b == b'\n') {
+        let end = start + len + 1;
+        if let Some(record) = decode(&bytes[start..start + len]) {
+            records.push((record, offset + end as u64));
+        }
+        start = end;
+    }
+    Ok((records, offset + start as u64))
 }
 
 /// Every complete record in a pending file.

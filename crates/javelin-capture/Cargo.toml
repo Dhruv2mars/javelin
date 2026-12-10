@@ -17,3 +17,8 @@ libc = "0.2.190"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The fanotify tests that need root build only with RUSTFLAGS="--cfg javelin_root_tests"
+# (tests/fanotify_root.rs says how to run them on the Linux VM).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(javelin_root_tests)'] }
