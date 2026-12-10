@@ -7,8 +7,11 @@
 //! Also here: ignore rules and holds, the secret check, and the bulk and size guards.
 
 pub mod cursor;
+pub mod fanotify;
 pub mod journal;
+pub mod mapped;
 pub mod pending;
+pub mod watcher;
 
 #[cfg(target_os = "macos")]
 pub mod fsevents;
