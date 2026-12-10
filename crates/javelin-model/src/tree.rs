@@ -20,6 +20,14 @@
 //! node by that child's last name. Names are strictly ascending. The empty folder is the empty
 //! level-0 node; only a repo root can be empty, and it needs no stored node.
 //!
+//! What a read checks: every node read is verified against its ID, decoded canonically, and
+//! checked against its parent (level, last name, and the lower bound its names lie above), so
+//! `lookup`, `list`, `walk` and `files` agree with each other or fail. `apply` and `diff` are
+//! sublinear because they never read a subtree both sides share, so they cannot vouch for one:
+//! a full `walk` is the check of a whole tree. A root is trusted because it was derived
+//! (`VersionRecord::verify_root`), which only ever builds well-formed trees, not because its
+//! nodes hash correctly.
+//!
 //! This builds on the design of `src/tree.rs` (same cut rule and update algorithm), with the
 //! spec's file entries (content and mode) and no hidden items.
 
