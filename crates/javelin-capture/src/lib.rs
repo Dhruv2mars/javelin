@@ -13,16 +13,27 @@
 //! - [`scan_layer`]: the stat scan before Publish, Stack and Update.
 //! - [`release`], [`holds`]: holds for status and `javelin release`.
 
+pub mod base;
+pub mod hold;
 pub mod ignore;
+pub mod index;
 pub mod journal;
+pub mod lock;
 pub mod secret;
+pub mod sink;
+mod snapshot;
 pub mod stat;
+pub mod turn;
 
 use std::path::{Path, PathBuf};
 
+pub use base::{BaseEntry, BaseIndex, MemoryBase};
+pub use hold::Hold;
 pub use ignore::{Action, IgnoreRules, Origin, Verdict};
+pub use index::LayerIndex;
 use javelin_model::{ErrorCode, RepoPath};
 pub use secret::{Allowlist, Finding, Fingerprint};
+pub use sink::{Change, MemorySink, SaveSink};
 pub use stat::Stat;
 
 #[derive(Debug, thiserror::Error)]
