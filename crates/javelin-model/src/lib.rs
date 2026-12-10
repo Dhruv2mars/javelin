@@ -13,7 +13,7 @@ mod id;
 mod path;
 
 pub use code::ErrorCode;
-pub use id::{ActionId, ContentId, DeviceId, LayerId, Position};
+pub use id::{ActionId, ContentId, DeviceId, LayerId, NodeId, Position, SessionRecordId, VersionHash};
 pub use path::{MAX_DEPTH, MAX_PATH, Mode, RepoPath};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -29,4 +29,26 @@ pub enum Error {
         expected: ContentId,
         actual: ContentId,
     },
+    /// A referenced node, chunk or record is not in the store that was asked.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Stored or received data is not what its ID or its predecessor says it is: a node whose
+    /// bytes fail their hash, a tampered version chain, a root that does not derive.
+    #[error("corrupt: {0}")]
+    Corrupt(String),
+    /// A store behind a model trait failed for a reason outside the model, such as I/O.
+    #[error("store failed: {0}")]
+    Store(String),
+}
+
+impl Error {
+    /// The agent-interface code this error answers with.
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            Self::Invalid(_) => ErrorCode::InvalidInput,
+            Self::HashMismatch { .. } | Self::Corrupt(_) => ErrorCode::Corrupt,
+            Self::NotFound(_) => ErrorCode::NotFound,
+            Self::Store(_) => ErrorCode::Io,
+        }
+    }
 }
