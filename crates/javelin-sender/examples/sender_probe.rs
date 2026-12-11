@@ -95,7 +95,7 @@ fn probe_start(harness: &Path) {
     }
     times.sort();
     println!(
-        "sender start trials={} p50_ms={:.1} p95_ms={:.1} max_ms={:.1}",
+        "sender_start trials={} p50_ms={:.1} p95_ms={:.1} max_ms={:.1}",
         times.len(),
         percentile(&times, 0.5),
         percentile(&times, 0.95),
@@ -229,7 +229,7 @@ fn probe_load(harness: &Path, layers: usize, seconds: u64) {
     let unacked: usize = pending.iter().map(VecDeque::len).sum();
     latencies.sort();
     println!(
-        "sender latency samples={} unacked={} p50_ms={:.0} p95_ms={:.0} max_ms={:.0}",
+        "sender_latency samples={} unacked={} p50_ms={:.0} p95_ms={:.0} max_ms={:.0}",
         latencies.len(),
         unacked,
         percentile(&latencies, 0.5),
@@ -239,7 +239,7 @@ fn probe_load(harness: &Path, layers: usize, seconds: u64) {
             .map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0)
     );
     println!(
-        "sender load layers={layers} seconds={seconds} saves={payload} cpu_s={cpu:.2} cpu_pct_of_core={:.2} rss_peak_kb={peak_rss}",
+        "sender_load layers={layers} seconds={seconds} saves={payload} cpu_s={cpu:.2} cpu_pct_of_core={:.2} rss_peak_kb={peak_rss}",
         cpu / seconds as f64 * 100.0
     );
 }
@@ -279,7 +279,7 @@ fn probe_launchd() {
     let folder = root.join("agents");
     agent.install(&folder).unwrap();
     let loaded = agent.load(&folder);
-    let mut line = format!("sender launchd loaded={}", loaded.is_ok());
+    let mut line = format!("sender_launchd loaded={}", loaded.is_ok());
     if loaded.is_ok() {
         // RunAtLoad runs it once at load with the queue empty; ThrottleInterval may then hold
         // the next run up to 60 s.
@@ -325,7 +325,7 @@ fn probe_systemd() {
     job.install(&folder).unwrap();
     let enabled = job.enable();
     let mut line = format!(
-        "sender systemd booted={booted} lingering={lingering} enabled={}",
+        "sender_systemd booted={booted} lingering={lingering} enabled={}",
         enabled.is_ok()
     );
     if let Err(error) = &enabled {
