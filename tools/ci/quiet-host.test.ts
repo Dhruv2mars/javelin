@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -72,6 +72,16 @@ test("a process the probe started keeps the lock after the probe exits", async (
   expect(second.code).toBe(75);
   expect(second.out).toBe("");
   expect(second.err).toContain("host busy: another timing run");
+});
+
+test("a symlink at the lock path refuses and its target is left alone", async () => {
+  const target = join(dir, "precious");
+  writeFileSync(target, "keep\n");
+  symlinkSync(target, lock);
+  const r = await run(probe("a", 0));
+  expect(r.code).toBe(75);
+  expect(r.out).toBe("");
+  expect(readFileSync(target, "utf8")).toBe("keep\n");
 });
 
 test("the probe's exit status passes through", async () => {
