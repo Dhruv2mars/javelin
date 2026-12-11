@@ -129,6 +129,27 @@ impl Shared {
         self.queue.park(&lock, name, why).map(|_| ())
     }
 
+    /// Parks a queued Publish under its save lock, and only if it is still the action the
+    /// caller means (`expect`; any Publish when `None`). Returns whether it parked one.
+    pub(crate) fn park_publish(
+        &self,
+        layer: LayerId,
+        expect: Option<ActionId>,
+        why: &Why,
+    ) -> io::Result<bool> {
+        let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+        if let Some(action) = expect {
+            let current = self.queue.read_publish(layer)?;
+            let still = current
+                .and_then(|item| item.request.request().ok())
+                .is_some_and(|request| request.action == action);
+            if !still {
+                return Ok(false);
+            }
+        }
+        self.queue.park(&lock, ItemName::Publish(layer), why)
+    }
+
     /// An expired sign-in parks every item it touched, so the OS job stops waking for them.
     fn on_node_error(&self, error: NodeError, layers: &[LayerId]) -> SendError {
         if let NodeError::Unauthorized(detail) = &error {
@@ -369,6 +390,10 @@ impl Shared {
             return Ok(Prepared::Gone);
         };
         let Ok(request) = item.request.request() else {
+            // Not the action a caller recorded, whatever it is: left for a full drain.
+            if expect.is_some() {
+                return Ok(Prepared::Gone);
+            }
             let why = Why::new(
                 ParkReason::Refused,
                 ErrorCode::Corrupt.as_str(),

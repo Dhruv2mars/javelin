@@ -876,3 +876,83 @@ fn an_unregistered_empty_layer_is_remaining_work_when_offline() {
     );
     assert!(machine.queue.contains(ItemName::Layer(layer)));
 }
+
+/// No node is known for any Layer; a hook runs on the first lookup.
+struct NoRouteAfter {
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Nodes for NoRouteAfter {
+    fn route(&self, _layer: LayerId) -> std::io::Result<Option<Route>> {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        Ok(None)
+    }
+}
+
+#[test]
+fn interactive_sync_never_parks_a_publish_queued_after_it_started() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    let first = queue_publish(&machine, layer, "src/a.rs", "a");
+    machine
+        .logs
+        .record_acknowledged(layer, first.checkpoint)
+        .unwrap();
+    machine.queue.remove(ItemName::Layer(layer)).unwrap();
+    let later = publish_request(layer, first.checkpoint, vec![change("src/b.rs", "a")]);
+    let (logs, queue, queued) = (machine.logs.clone(), machine.queue.clone(), later.clone());
+    let mut parts = machine.parts(node);
+    parts.nodes = Arc::new(NoRouteAfter {
+        hook: Mutex::new(Some(Box::new(move || {
+            // Another drainer settled the recorded Publish; the agent queued a new one.
+            let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+            queue.remove(ItemName::Publish(layer)).unwrap();
+            queue.queue_publish(&lock, &queued).unwrap();
+        }))),
+    });
+    assert!(matches!(
+        sync_interactive(&parts, &Settings::default()).unwrap(),
+        Interactive::Done { .. }
+    ));
+    assert!(machine.queue.parked().unwrap().is_empty());
+    let item = machine.queue.read_publish(layer).unwrap().unwrap();
+    assert_eq!(item.request.request().unwrap().action, later.action);
+}
+
+#[test]
+fn interactive_sync_never_parks_an_item_it_did_not_record() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    let first = queue_publish(&machine, layer, "src/a.rs", "a");
+    machine
+        .logs
+        .record_acknowledged(layer, first.checkpoint)
+        .unwrap();
+    machine.queue.remove(ItemName::Layer(layer)).unwrap();
+    let path = machine
+        .queue
+        .queue_dir()
+        .join(ItemName::Publish(layer).file_name());
+    let replaced = path.clone();
+    let parts = hooked(&machine, &node, move || {
+        // Replaced, after the sync recorded it, by an item that checks out but doesn't decode
+        // (a newer writer's format, say).
+        let mut body = b"JVPUBQ1\n".to_vec();
+        body.push(0);
+        body.extend_from_slice(&8u64.to_le_bytes());
+        body.extend_from_slice(b"not json");
+        let sum = ContentId::of(&body);
+        body.extend_from_slice(sum.as_bytes());
+        fs::write(&replaced, body).unwrap();
+    });
+    assert!(matches!(
+        sync_interactive(&parts, &Settings::default()).unwrap(),
+        Interactive::Done { .. }
+    ));
+    assert!(machine.queue.parked().unwrap().is_empty());
+    assert!(path.exists());
+}
