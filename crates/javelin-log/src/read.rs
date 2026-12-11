@@ -137,7 +137,7 @@ pub struct Positions {
     pub saved: Position,
     /// The last checkpoint with capture complete: everything through it survives power loss.
     pub checkpointed: Position,
-    /// What the node has acknowledged.
+    /// What the node has acknowledged, as far as the log trusts it and at most `saved`.
     pub uploaded: Position,
 }
 
@@ -148,7 +148,9 @@ impl Store {
         Ok(Positions {
             saved: self.tail(),
             checkpointed: self.checkpointed,
-            uploaded: crate::uploaded::read(&*self.disk, &self.dir)?,
+            // Never past this view's tail: an acknowledgement beyond it names records this
+            // view doesn't hold (not yet read, or lost to power loss).
+            uploaded: crate::uploaded::read(&*self.disk, &self.dir)?.min(self.tail()),
         })
     }
 

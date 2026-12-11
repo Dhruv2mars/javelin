@@ -12,7 +12,8 @@
 //!
 //! - [`Log`]: the writer. [`Log::append`], [`Log::checkpoint`], [`Log::reclaim`].
 //! - [`LogReader`]: a reader in another process (the sender), which never writes.
-//! - [`set_uploaded`], [`uploaded`], [`positions`]: the uploaded sidecar and cheap status.
+//! - [`set_uploaded`], [`uploaded`], [`reconcile_uploaded`], [`positions`]: the uploaded
+//!   sidecar and cheap status.
 //! - [`Record`], [`decode_frame`]: the frame codec, shared with the node.
 //!
 //! # The folder
@@ -125,7 +126,7 @@ pub use read::{ContentRead, LayerState, PathState, Positions, RawFrame, RawFrame
 pub use reader::{LogReader, positions};
 pub use reclaim::ReclaimReport;
 pub use store::Records;
-pub use uploaded::{set_uploaded, uploaded};
+pub use uploaded::{reconcile_uploaded, set_uploaded, uploaded};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -172,6 +173,11 @@ pub struct OpenReport {
     /// A reclaim was interrupted; its unfinished copies were removed and the old segments,
     /// still whole, remain.
     pub interrupted_reclaim: bool,
+    /// The node acknowledged the log through this position, past what survived here (power
+    /// loss took records the node had acknowledged). Positions after the surviving tail count
+    /// as unacknowledged, for reclaim and status, until the caller reconciles with the node
+    /// and calls [`reconcile_uploaded`]. Reported by every open until then.
+    pub uploaded_beyond_tail: Option<Position>,
 }
 
 /// A torn tail cut from the last segment.

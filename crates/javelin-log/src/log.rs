@@ -143,6 +143,8 @@ impl Log {
         let (store, repairs) = Store::load(disk, dir, true)?;
         report.cut = repairs.cut;
         report.set_aside = repairs.set_aside;
+        report.uploaded_beyond_tail =
+            crate::uploaded::cap_at_tail(&*store.disk, dir, store.tail())?;
         Ok((
             Self {
                 store,

@@ -8,7 +8,7 @@ use super::crc;
 const HINT_MAGIC: [u8; 8] = *b"JVLHINT1";
 pub(crate) const HINT_LEN: usize = 52;
 const UPLOADED_MAGIC: [u8; 8] = *b"JVLUPLD1";
-pub(crate) const UPLOADED_LEN: usize = 20;
+pub(crate) const UPLOADED_LEN: usize = 28;
 const INTENT_MAGIC: [u8; 8] = *b"JVLRCLM1";
 
 /// Where the writer last checkpointed, so an open scans only what came after.
@@ -56,23 +56,48 @@ pub(crate) fn decode_hint(bytes: &[u8]) -> Option<Hint> {
     })
 }
 
-pub(crate) fn encode_uploaded(position: Position) -> [u8; UPLOADED_LEN] {
+/// The uploaded sidecar.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Uploaded {
+    /// The position the node acknowledged.
+    pub acked: Position,
+    /// Set when power loss left the log shorter than `acked`: positions past this one were
+    /// written again after the acknowledgement, so they count as acknowledged only once the
+    /// caller has reconciled with the node.
+    pub trusted_through: Option<Position>,
+}
+
+impl Uploaded {
+    /// The acknowledged position the log may rely on.
+    pub(crate) fn trusted(&self) -> Position {
+        self.trusted_through
+            .map_or(self.acked, |through| self.acked.min(through))
+    }
+}
+
+pub(crate) fn encode_uploaded(uploaded: &Uploaded) -> [u8; UPLOADED_LEN] {
     let mut bytes = [0; UPLOADED_LEN];
     bytes[..8].copy_from_slice(&UPLOADED_MAGIC);
-    bytes[8..16].copy_from_slice(&position.get().to_le_bytes());
-    let sum = crc(&bytes[..16]);
-    bytes[16..].copy_from_slice(&sum.to_le_bytes());
+    bytes[8..16].copy_from_slice(&uploaded.acked.get().to_le_bytes());
+    let through = uploaded.trusted_through.map_or(u64::MAX, Position::get);
+    bytes[16..24].copy_from_slice(&through.to_le_bytes());
+    let sum = crc(&bytes[..24]);
+    bytes[24..].copy_from_slice(&sum.to_le_bytes());
     bytes
 }
 
-pub(crate) fn decode_uploaded(bytes: &[u8]) -> Option<Position> {
+pub(crate) fn decode_uploaded(bytes: &[u8]) -> Option<Uploaded> {
     if bytes.len() != UPLOADED_LEN
         || bytes[..8] != UPLOADED_MAGIC
-        || crc(&bytes[..16]).to_le_bytes() != bytes[16..]
+        || crc(&bytes[..24]).to_le_bytes() != bytes[24..]
     {
         return None;
     }
-    Some(Position(u64::from_le_bytes(bytes[8..16].try_into().ok()?)))
+    let through = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    Some(Uploaded {
+        acked: Position(u64::from_le_bytes(bytes[8..16].try_into().ok()?)),
+        trusted_through: (through != u64::MAX).then_some(Position(through)),
+    })
 }
 
 pub(crate) fn encode_intent(segments: &[Position]) -> Vec<u8> {
@@ -101,12 +126,20 @@ mod tests {
             chunks_before: 2,
         };
         assert_eq!(decode_hint(&encode_hint(&hint)), Some(hint));
-        assert_eq!(
-            decode_uploaded(&encode_uploaded(Position(42))),
-            Some(Position(42))
-        );
-        let mut bad = encode_uploaded(Position(42));
-        bad[9] ^= 1;
-        assert_eq!(decode_uploaded(&bad), None);
+        for uploaded in [
+            Uploaded {
+                acked: Position(42),
+                trusted_through: None,
+            },
+            Uploaded {
+                acked: Position(42),
+                trusted_through: Some(Position(40)),
+            },
+        ] {
+            assert_eq!(decode_uploaded(&encode_uploaded(&uploaded)), Some(uploaded));
+            let mut bad = encode_uploaded(&uploaded);
+            bad[9] ^= 1;
+            assert_eq!(decode_uploaded(&bad), None);
+        }
     }
 }

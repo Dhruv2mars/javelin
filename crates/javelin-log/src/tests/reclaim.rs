@@ -165,10 +165,13 @@ fn chunks_another_kept_save_names_are_kept() {
 fn uploaded_never_moves_backward() {
     let sim = Sim::new();
     let (log, _) = open(&sim, Options::default());
-    assert_eq!(log.positions().unwrap().uploaded, Position::ZERO);
+    let read = || crate::uploaded::read(&*sim.disk(), &dir()).unwrap();
+    assert_eq!(read(), Position::ZERO);
     assert_eq!(set_uploaded(&sim, Position(10)), Position(10));
     assert_eq!(set_uploaded(&sim, Position(5)), Position(10));
-    assert_eq!(log.positions().unwrap().uploaded, Position(10));
+    assert_eq!(read(), Position(10));
+    // Status never reports an acknowledgement past the records it sees.
+    assert_eq!(log.positions().unwrap().uploaded, log.saved());
     assert_eq!(set_uploaded(&sim, Position(12)), Position(12));
     assert_eq!(
         crate::uploaded::read(&*sim.disk(), &dir()).unwrap(),
@@ -176,7 +179,7 @@ fn uploaded_never_moves_backward() {
     );
     // A damaged sidecar reads as nothing acknowledged, which keeps every byte.
     sim.put_file(&dir().join(crate::uploaded::UPLOADED_NAME), b"garbage");
-    assert_eq!(log.positions().unwrap().uploaded, Position::ZERO);
+    assert_eq!(read(), Position::ZERO);
 }
 
 #[test]

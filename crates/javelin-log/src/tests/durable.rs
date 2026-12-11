@@ -5,7 +5,7 @@ use javelin_model::Position;
 
 use super::*;
 use crate::{
-    Error, LogReader,
+    ContentRead, Error, LogReader,
     sim::{Call, Loss},
     store::seg_name,
 };
@@ -148,6 +148,65 @@ fn reclaim_never_drops_bytes_only_the_unflushed_tail_supersedes() {
     sim.restart_after_power_loss(Loss::Drop);
     let (mut log, _) = open(&sim, small());
     rebuildable(&mut log);
+}
+
+#[test]
+fn an_acknowledgement_beyond_the_surviving_tail_is_not_trusted() {
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, small());
+    save(&mut log, "a", &bytes(1, 300)).unwrap();
+    save(&mut log, "a", &bytes(2, 300)).unwrap();
+    let durable = checkpoint(&mut log).unwrap();
+    save(&mut log, "a", &bytes(3, 300)).unwrap();
+    save(&mut log, "b", &bytes(4, 300)).unwrap();
+    // The node acknowledged 1..=5 and the sidecar reached the disk; the log's 4 and 5 did not.
+    set_uploaded(&sim, Position(5));
+    crate::uploaded::make_durable(&*sim.disk(), &dir()).unwrap();
+    drop(log);
+    sim.restart_after_power_loss(Loss::Drop);
+
+    // Before any writer opens, status already stops at what survived.
+    assert_eq!(reader(&sim).unwrap().positions().unwrap().uploaded, durable);
+    let (mut log, report) = open(&sim, small());
+    assert_eq!(report.uploaded_beyond_tail, Some(Position(5)));
+    assert_eq!(log.saved(), durable);
+    assert_eq!(log.positions().unwrap().uploaded, durable);
+    assert_eq!(reader(&sim).unwrap().positions().unwrap().uploaded, durable);
+    // New records take positions 4 and 5. The node never had them.
+    let fresh = save(&mut log, "a", &bytes(5, 300)).unwrap();
+    save(&mut log, "a", &bytes(6, 300)).unwrap();
+    let report = log.reclaim(&[]).unwrap();
+    assert_eq!(report.uploaded, durable);
+    assert_eq!(
+        log.read_content(fresh).unwrap(),
+        ContentRead::Bytes(bytes(5, 300))
+    );
+    // Nor once the tail passes the stale acknowledgement, in a later process.
+    save(&mut log, "a", &bytes(7, 300)).unwrap();
+    checkpoint(&mut log).unwrap();
+    drop(log);
+    let (mut log, report) = open(&sim, small());
+    assert_eq!(report.uploaded_beyond_tail, Some(Position(5)));
+    assert_eq!(log.positions().unwrap().uploaded, durable);
+    assert_eq!(log.reclaim(&[]).unwrap().uploaded, durable);
+    assert_eq!(
+        log.read_content(fresh).unwrap(),
+        ContentRead::Bytes(bytes(5, 300))
+    );
+    // The ordinary setter moves the acknowledgement on but never lifts the cap.
+    assert_eq!(set_uploaded(&sim, log.saved()), durable);
+    assert_eq!(log.positions().unwrap().uploaded, durable);
+
+    // The caller reconciles with the node, then sets the acknowledged position itself.
+    assert_eq!(
+        crate::uploaded::reconcile(&*sim.disk(), &dir(), durable).unwrap(),
+        durable
+    );
+    drop(log);
+    let (log, report) = open(&sim, small());
+    assert_eq!(report.uploaded_beyond_tail, None);
+    assert_eq!(set_uploaded(&sim, log.saved()), log.saved());
+    assert_eq!(log.positions().unwrap().uploaded, log.saved());
 }
 
 #[test]

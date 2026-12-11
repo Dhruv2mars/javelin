@@ -104,8 +104,11 @@ impl Log {
             uploaded: crate::uploaded::make_durable(&*disk, &dir)?,
             ..ReclaimReport::default()
         };
-        let uploaded = report.uploaded;
         let tail = self.store().tail();
+        // The open capped an acknowledgement past the surviving tail, so this never exceeds
+        // the tail; the clamp keeps reclaim safe whatever the sidecar says.
+        report.uploaded = report.uploaded.min(tail);
+        let uploaded = report.uploaded;
         let mut pins: Vec<(Position, Position)> = pins
             .iter()
             .map(|pin| (*pin.start(), (*pin.end()).min(tail)))
