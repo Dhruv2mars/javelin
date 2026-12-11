@@ -23,28 +23,44 @@ Foundation (this branch):
   Evidence: 18 tests; clippy `-D warnings` on the workspace; `cargo check` for
   x86_64-unknown-linux-gnu and x86_64-pc-windows-gnu.
 
-Wave 1 (one branch, worktree, subagent and trail each; all branch from the foundation):
+Wave 1 (one branch, worktree, subagent and trail each). The trails stack in this order:
+core 148, model 143, log 145, sender 146, trash 147, capture 152, journal 154, layers 155. A box
+is ticked when the area is built, verified here and through its Sol review.
 - [x] 1. Model: chunking, prolly-tree folders, version records, change lists (`feat/vcs-model`,
   trail 143). Evidence: 35 tests; 1M-entry tree built in 513 ms, one change writes 4 to 5 nodes,
   a 100-path diff 3 to 7 ms, chunking 668 MB/s; checks for Linux, Windows and wasm32. Sol: three
   rounds, S1 to S3 fixed for every read; open dispute on whether `diff` must validate the
   subtrees it skips (hub decides; see the trail).
-- [ ] 2. The local save log (`feat/vcs-log`, trail 145). Built: 36 tests over the simulated-disk
-  fault model. Sol round 1 found 11 (reclaim and the uploaded mark trusting an unflushed tail,
-  reader handles across reclaim, the checkpoint reported before its flush); fixes in progress.
-- [ ] 3a. Layers: layout, clone create, base copy and index, budget, adaptive limits (`feat/vcs-layers`).
+- [ ] 2. The local save log (`feat/vcs-log`, trail 145). Built: 48 tests over the simulated-disk
+  fault model; append 77k/s at 1 KiB, a checkpoint is one flush (p50 4.9 ms), a writer's open
+  0.29 ms with no flush. Sol round 1: 11 findings, all fixed with a failing test each; round 2
+  pending.
+- [ ] 3a. Layers: layout, clones, base copies and index, budget, adaptive limits
+  (`feat/vcs-layers`, trail 155). Built: 45 tests; create returns p95 9.6 ms; a full 100k-file
+  Layer ready p95 1,519 ms (target 1.5 s: missed by 19 ms); a scoped Layer of 11k entries ready
+  p95 215 ms (target 100 ms: missed). Sol review pending.
 - [ ] 3b. Trash queue with the byte check, hibernation, sparse scope (`feat/vcs-trash`, trail 147).
   Built: 48 tests, a SIGKILL at each step of a trash move, a drain, hibernation 1 to 8, reopen,
   widen and narrow; hibernate to stub for 100k files p50 435 ms (target 2 s); checked drain 4.1k
-  to 5.6k files/s. Sol review running. Not built: close and the recovery folder, warm-folder
-  re-clone.
-- [ ] 4a. Capture: ignores, holds, guards, index and stat scan, save lock, hooks, checkpoints (`feat/vcs-capture`).
-- [ ] 4b. Change journals: FSEvents reader and cursors, the Linux fanotify watcher (`feat/vcs-journal`).
+  to 5.6k files/s. Sol round 1: 15 findings; and on Linux 20 tests fail because processes of
+  other users cannot be inspected and count as busy. Fixes in progress. Not built: close and
+  the recovery folder, warm-folder re-clone.
+- [ ] 4a. Capture: ignores, holds, guards, index and stat scan, save lock, hooks, checkpoints
+  (`feat/vcs-capture`, trail 152). Built: 61 tests; stat scan of 100k files warm p95 127 ms
+  (target 300 ms); hook for 1 file p95 19.4 ms, 10 files 28.5 ms (budget 30 ms) with an index of
+  20k entries. Open: a hook loads the whole per-Layer index, so at 100k changed paths the load
+  alone is 31 ms. Sol review pending.
+- [ ] 4b. Change journals: FSEvents reader and cursors, the Linux fanotify watcher, the mapped
+  pass (`feat/vcs-journal`, trail 154). Built: 38 tests on real FSEvents; 1,000 write-then-read
+  pairs and 10,000 checkpoint pairs with zero misses. Open: the fanotify kernel glue has never
+  run (9 root-only tests wait for the Linux VM). Sol review pending.
 - [ ] 5. Process model: sender, lock, queue items, OS retry job, node trait and mock
-  (`feat/vcs-sender`, trail 146). Built: 53 tests over an injected clock. Sol review running.
-  Open: launchd did not start the job at load; check at a real login.
+  (`feat/vcs-sender`, trail 146). Built: 64 tests over an injected clock, 20 runs in a row. Sol
+  round 1: 11 findings, 9 fixed, the unused offline-suffix exchange deleted, batch-ID replay
+  disputed from the spec; round 2 pending. Open: launchd did not start the job at load; check
+  at a real login.
 
-Wave 2 (after wave 1 is integrated here):
+Wave 2 (after wave 1 is integrated at the stack tip):
 - [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
   the real scan (`feat/vcs-runtime`, crate `javelin-layer`). Built: 15 tests (end to end, rebuild
   equals the folder, SIGKILL at every step of save, checkpoint, hibernate, reopen, widen and
@@ -56,11 +72,10 @@ Wave 2 (after wave 1 is integrated here):
   (~80 us a file on APFS) and a fresh clone's stats are not trusted for 2 s. Not built: publish,
   unclean-start recovery, the command line, the detached checkpoint finisher, evict and
   warm-folder pressure steps.
-- [ ] Sender uploads from the logs; offline behaviour, unclean-start recovery, queued and frozen
-  Publish (area 6).
-- [ ] Agent interface: the JSON contract, status, doctor (area 7).
+- [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6).
+- [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7).
 - [ ] Linux verification on the Instabox VM (XFS reflink, fanotify, systemd path unit, kill tests).
-- [ ] Proof-gate probes under `tools/vcs-probes/`.
+- [ ] Proof-gate runner over `tools/vcs-probes/` against the section 13 numbers.
 
 Conflicts between the existing code and the locked spec (the spec wins):
 - Content IDs: `javelin::ObjectId::for_blob` hashes a kind tag plus the bytes; the spec names a
@@ -93,6 +108,21 @@ Follow-ups found on the way:
 - Reference-root caching for tree reads belongs to the Layer runtime (model Sol S4).
 - The trash drain is single-threaded: 10 hibernated Layers drained in 279 to 346 s against 58 to
   75 s deleting in place.
+- Hooks need a per-Layer index with single-path lookup (capture: the whole index is loaded).
+- Under load the FSEvents history replay takes about 300 ms, so hooks fall back to "dirty
+  since" and checkpoints to scans; the read boundary is a marker file, not only a flush (the
+  spec's wording should follow).
+- A burst of 100 creates returned at p95 5.4 s on a loaded machine: F_FULLFSYNC of the Layer
+  record waits on the clones' metadata. F_BARRIERFSYNC would fix it at a durability cost: an
+  owner decision.
+- FSEvents history purged by age without a UUID change is not detected.
+- Windows: a durable `write_atomic` flushes the renamed file to force NTFS's log through the
+  rename; no power-cut test has confirmed it. A Windows materializer must check by identity
+  that a folder it writes into is not `.javelin` (NTFS short names vary). Neither matters until
+  Windows is a supported platform for the local core.
+- Sol reviews: the Codex quota ran out on 2026-12-11 (back 2026-12-15 12:54). Done: model
+  (3 rounds), foundation (2), sender (2), log (1), trash (1). Not yet run: log round 2, trash
+  round 2, and round 1 for capture, journal and layers.
 
 ## Direction of 2026-10-26
 
@@ -371,6 +401,9 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-10 | Native packages (packager tests, reproducible build; all OSes, feat/vcs-core) | caught regression | the packager's source list lacked the six new local-core crates, so the copied tree named workspace members it did not hold; `source_files` and both test copies now list them |
 | 2026-12-11 | javelin-layer `a_hundred_layers_from_a_hundred_processes_each_save_into_their_own_log` (feat/vcs-runtime) | caught regression | machine recovery read another process's create intent while `write_atomic` was still writing its temporary sibling, and failed with Corrupt; recovery now reads only finished `.json` intents |
 | 2026-12-10 | Checks: cargo deny (feat/vcs-core) | caught regression | three new advisories on serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) and yanked serde 1.0.229, published after main's last run; Cargo.lock moves to serde_json 1.0.157 and serde 1.0.230 |
+| 2026-12-11 | javelin-sender offline-exit test (failed once for the reviewer: exit at 32.5 s, not 32.0 s) | caught regression | the sender could start an offline retry at its idle deadline, depending on backoff jitter, and then stay up for it; it now counts its reasons to stay before it dispatches |
+| 2026-12-11 | javelin-capture kill test for the pending file (during development) | change detector | its marker parser expected `@@ready` on a line of its own; libtest prints the test name on the same line |
+| 2026-12-11 | javelin-capture lock test (during development) | change detector | it modelled a killed drainer that still held its lock, which a dead process cannot do |
 
 ## Merge rule for flaky tests (2026-10-28)
 

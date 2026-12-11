@@ -226,6 +226,13 @@ fn proc_text_is_parsed_strictly() {
     assert_eq!(status_uids("Uid:\t1000\n"), None);
     assert_eq!(status_uids("Name:\tx\n"), None);
 
+    assert_eq!(
+        status_permitted("Uid:\t1\t1\t1\t1\nCapPrm:\t0000000800000000\nCapEff:\t0\n"),
+        Some(1 << 35)
+    );
+    assert_eq!(status_permitted("CapPrm:\tzz\n"), None);
+    assert_eq!(status_permitted("Name:\tx\n"), None);
+
     let line = "7f00-7f01 rw-s 00000000 fd:01 1234                       /data/m.bin";
     assert_eq!(
         shared_writable_map(line).unwrap(),

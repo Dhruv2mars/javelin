@@ -208,6 +208,19 @@ fn workspace_members(source: &Path) -> Result<Vec<String>> {
         let member = member
             .as_str()
             .ok_or_else(|| crate::Error("a workspace member is not a string".into()))?;
+        // A member is a folder inside the source tree. Anything else (absolute, `..`) would
+        // make a caller that copies the listed files write outside its own folder.
+        let inside = !member.is_empty()
+            && !member.contains('\\')
+            && Path::new(member).components().all(|part| {
+                matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            });
+        if !inside {
+            bail!("workspace member {member:?} is not a folder inside the workspace");
+        }
         if member.contains(['*', '?', '[']) {
             bail!(
                 "workspace member {member:?} is a pattern; the fingerprint needs each folder listed"
