@@ -428,9 +428,27 @@ impl Store {
         let mut tail_checkpoint = Position::ZERO;
         let mut unconfirmed = (Position::ZERO, Position::ZERO);
         let mut entry_durable = true;
+        // A reader opens every segment now, oldest first. Reclaim rewrites segments newest
+        // first, and a chunk frame always comes before the saves that name it, so a set of
+        // handles opened in this order never holds a save whose local chunk is missing from
+        // the older handle it lives in. Opening lazily, a reader could pair an old save with a
+        // rewritten chunk segment. The writer reclaims itself, so it opens lazily.
+        let mut opened: Vec<Option<Arc<dyn DiskFile>>> = Vec::with_capacity(firsts.len());
+        for &(first, part) in &firsts {
+            opened.push(if writable {
+                None
+            } else {
+                match disk.open(&dir.join(seg_name(first, part)), false) {
+                    Ok(file) => Some(file),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                }
+            });
+        }
         while let Some(&(first, part)) = firsts.last() {
             let path = dir.join(seg_name(first, part));
-            let file = match disk.open(&path, writable) {
+            let preopened = opened.get_mut(firsts.len() - 1).and_then(Option::take);
+            let file = match preopened.map_or_else(|| disk.open(&path, writable), Ok) {
                 Ok(file) => file,
                 // A reader can race a writer that is setting a broken segment aside.
                 Err(error) if !writable && error.kind() == io::ErrorKind::NotFound => {
@@ -539,12 +557,13 @@ impl Store {
         }
         let mut segs: Vec<Seg> = firsts
             .iter()
+            .zip(&mut opened)
             .take(firsts.len().saturating_sub(1))
-            .map(|&(first, part)| Seg {
+            .map(|(&(first, part), file)| Seg {
                 first,
                 part,
                 path: dir.join(seg_name(first, part)),
-                file: None,
+                file: file.take(),
                 state: SegState::Sealed(None),
             })
             .collect();

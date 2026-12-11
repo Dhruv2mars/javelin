@@ -1,7 +1,7 @@
 use javelin_model::Position;
 
 use super::*;
-use crate::{ContentRead, LogReader, store::seg_name};
+use crate::{Append, Body, ContentRead, Data, LogReader, NewChunk, NewSave, store::seg_name};
 
 fn reader(sim: &Sim) -> LogReader {
     LogReader::open_on(sim.disk(), &dir()).unwrap()
@@ -133,4 +133,66 @@ fn a_reader_keeps_reading_whole_records_across_a_reclaim() {
         ContentRead::NotLocal { .. }
     ));
     let _ = seg_name(Position(1), 0);
+}
+
+#[test]
+fn a_reader_never_sees_a_save_promise_a_chunk_its_view_lacks() {
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, small());
+    let shared = bytes(1, 400);
+    let id = javelin_model::ContentId::of(&shared);
+    chunked(&mut log, "x", &[shared.clone(), bytes(2, 400)]).unwrap();
+    for i in 0..8 {
+        save(&mut log, &format!("f{i}"), &bytes(10 + i, 300)).unwrap();
+    }
+    // y names x's first chunk, held in an earlier segment, without writing it again.
+    let y = log
+        .append(Append::Save(NewSave {
+            path: &path("y"),
+            mode: javelin_model::Mode::File,
+            content: id,
+            data: Data::Chunks(&[NewChunk {
+                id,
+                len: 400,
+                bytes: None,
+            }]),
+        }))
+        .unwrap();
+    for i in 0..8 {
+        save(&mut log, &format!("g{i}"), &bytes(20 + i, 300)).unwrap();
+    }
+    checkpoint(&mut log).unwrap();
+    let mut reader = reader(&sim);
+    // The reader reads y, so it holds y's segment, and has not read x's.
+    assert!(matches!(
+        reader.record(y).unwrap().save().unwrap().body,
+        Body::Chunks(_)
+    ));
+
+    // Both saves are superseded and acknowledged; reclaim drops their bytes and the chunk.
+    chunked(&mut log, "x", &[bytes(3, 400)]).unwrap();
+    save(&mut log, "y", b"new").unwrap();
+    crate::uploaded::set(&*sim.disk(), &dir(), log.saved()).unwrap();
+    let report = log.reclaim(&[]).unwrap();
+    assert_eq!(report.saves_reclaimed, 2);
+    assert!(log.read_chunk(&id).unwrap().is_none());
+
+    // Whatever the reader sees of y, its content read agrees with its record.
+    let record = reader.record(y).unwrap();
+    match &record.save().unwrap().body {
+        Body::Chunks(chunks) => {
+            assert!(chunks[0].local);
+            assert_eq!(reader.read_chunk(&id).unwrap(), Some(shared.clone()));
+            assert_eq!(reader.read_content(y).unwrap(), ContentRead::Bytes(shared));
+        }
+        Body::Reclaimed { .. } => {
+            assert!(matches!(
+                reader.read_content(y).unwrap(),
+                ContentRead::NotLocal { .. }
+            ));
+        }
+        body => panic!("{body:?}"),
+    }
+    let check = reader.verify().unwrap();
+    assert!(check.is_clean(), "{:?}", check.problems);
 }
