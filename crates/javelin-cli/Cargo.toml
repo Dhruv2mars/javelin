@@ -24,6 +24,10 @@ ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 javelin-identity = { path = "../javelin-identity" }
+# The `javelin core` tests open a sibling session's turn, and stop a sender a test started.
+javelin-capture = { path = "../javelin-capture" }
+javelin-os = { path = "../javelin-os" }
+libc = "0.2.190"
 # The `javelin core` tests seed a machine root and drive the mock node beside the binary.
 javelin-layer = { path = "../javelin-layer" }
 javelin-machine = { path = "../javelin-machine" }

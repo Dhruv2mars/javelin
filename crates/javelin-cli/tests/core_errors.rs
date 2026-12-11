@@ -16,13 +16,10 @@ use serde_json::json;
 const BASE: &[(&str, &str)] = &[("README.md", "hello\n")];
 
 /// Codes no command reaches today, each with why. Kept in step with agent-cli.md.
-const UNREACHABLE: [(&str, &str); 9] = [
+const UNREACHABLE: [(&str, &str); 6] = [
     ("deps_shared", "dependency trees (section 5) are not built"),
     ("deps_missing", "dependency trees (section 5) are not built"),
-    ("sibling_turn_open", "Publish is area 6's"),
-    ("publish_in_flight", "Publish is area 6's"),
     ("update_incomplete", "Update and Stack are not built"),
-    ("conflict", "Publish is area 6's"),
     (
         "pending_capture",
         "the runtime finishes a pending checkpoint in the same call; no journal source is wired",
@@ -37,7 +34,8 @@ const UNREACHABLE: [(&str, &str); 9] = [
     ),
 ];
 
-const REACHED: [&str; 13] = [
+/// `sibling_turn_open`, `publish_in_flight` and `conflict` are reached in core_publish.rs.
+const REACHED: [&str; 16] = [
     "invalid_input",
     "not_found",
     "not_built",
@@ -51,6 +49,9 @@ const REACHED: [&str; 13] = [
     "secret_suspected",
     "bulk_add_suspected",
     "large_file_held",
+    "sibling_turn_open",
+    "publish_in_flight",
+    "conflict",
 ];
 
 #[test]
@@ -102,9 +103,8 @@ fn an_unknown_layer_is_not_found() {
 fn the_specs_commands_from_other_areas_are_not_built() {
     let root = Root::new(BASE);
     for args in [
-        &["publish"][..],
+        &["publish", "--update"][..],
         &["layer", "update"],
-        &["layer", "close"],
         &["ls"],
         &["show"],
         &["search"],

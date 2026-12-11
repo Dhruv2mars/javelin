@@ -7,11 +7,12 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use javelin_layer::Runtime;
-use javelin_machine::{Change, Machine, MemoryContent, RepoName};
+use javelin_machine::{Change, Layout, Machine, MemoryContent, RepoName};
 use javelin_model::{ErrorCode, Mode, RepoPath};
 use serde_json::Value;
 
@@ -83,6 +84,56 @@ impl Root {
         self.dir.path().canonicalize().unwrap().join("node")
     }
 
+    /// `mock:<node folder>`, for `--node` and `JAVELIN_NODE`.
+    pub fn node_arg(&self) -> String {
+        format!("mock:{}", self.node_dir().display())
+    }
+
+    /// The mock node, whose World already holds the base as version 1: a Publish becomes
+    /// version 2 and later.
+    pub fn node(&self) -> javelin_sender::mock::MockNode {
+        let node = javelin_sender::mock::MockNode::in_folder(self.node_dir()).unwrap();
+        node.set_head(1).unwrap();
+        node
+    }
+
+    /// Starts `javelin core <args> --json` without waiting for it.
+    pub fn spawn(&self, args: &[&str]) -> Child {
+        let mut command = self.command(args, self.dir.path());
+        command
+            .arg("--json")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command.spawn().unwrap()
+    }
+
+    /// Runs from `cwd` with extra environment variables (`JAVELIN_NODE` for a hook).
+    pub fn run_env(
+        &self,
+        args: &[&str],
+        cwd: &Path,
+        stdin: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> Run {
+        let mut command = self.command(args, cwd);
+        command.arg("--json");
+        for (name, value) in vars {
+            command.env(name, value);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(text) = stdin {
+            input.write_all(text.as_bytes()).unwrap();
+        }
+        drop(input);
+        finish(child.wait_with_output().unwrap())
+    }
+
     fn command(&self, args: &[&str], cwd: &Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_javelin"));
         command.arg("core").args(args).current_dir(cwd);
@@ -129,17 +180,7 @@ impl Root {
             }
             None => command.output().unwrap(),
         };
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        let json = one_object(&stdout);
-        let exit = output.status.code().unwrap();
-        check_contract(&json, exit);
-        Run {
-            json,
-            exit,
-            stdout,
-            stderr,
-        }
+        finish(output)
     }
 
     /// Runs without `--json`: human text.
@@ -161,6 +202,89 @@ impl Root {
             result["layer"].as_str().unwrap().to_owned(),
             PathBuf::from(result["folder"].as_str().unwrap()),
         )
+    }
+}
+
+/// The machine's sender, if one holds the sender lock: its process ID.
+pub fn sender_pid(root: &Path) -> Option<u32> {
+    holder(&Machine::open(root).ok()?.layout().sender_lock())
+}
+
+/// The process holding a sender lock, as the sender marks itself in it.
+fn holder(lock: &Path) -> Option<u32> {
+    if !javelin_os::FileLock::is_held(lock).unwrap_or(false) {
+        return None;
+    }
+    let text = fs::read_to_string(lock).ok()?;
+    let mut fields = text.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(pid)), Some(Ok(start))) = (fields.next(), fields.next()) else {
+        return None;
+    };
+    let process = javelin_os::ProcessRef {
+        pid: pid as u32,
+        start,
+    };
+    process.is_alive().then_some(process.pid)
+}
+
+impl Drop for Root {
+    /// A sender a test's command started outlives the command by design; it must not outlive
+    /// the test's folder. The root moves aside first, in one rename, so a sender starting now
+    /// can't open the machine and exits; then whatever sender holds the lock there is killed,
+    /// and this process keeps the lock until it exits.
+    fn drop(&mut self) {
+        let aside = self.root.with_extension("gone");
+        if fs::rename(&self.root, &aside).is_err() {
+            return;
+        }
+        let lock = Layout::new(&aside).sender_lock();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match javelin_os::FileLock::try_acquire(&lock) {
+                Ok(Some(held)) => {
+                    std::mem::forget(held);
+                    return;
+                }
+                Ok(None) => {
+                    if let Some(pid) = holder(&lock) {
+                        // SAFETY: kill(2) with a process ID just checked against its start time.
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                }
+                Err(_) => return,
+            }
+            if Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// Waits for a condition another process makes true. The deadline is a hang guard, not a
+/// timing assumption: the condition is checked, never slept on.
+pub fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A finished run, checked against the output contract.
+pub fn finish(output: std::process::Output) -> Run {
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let json = one_object(&stdout);
+    let exit = output.status.code().unwrap();
+    check_contract(&json, exit);
+    Run {
+        json,
+        exit,
+        stdout,
+        stderr,
     }
 }
 

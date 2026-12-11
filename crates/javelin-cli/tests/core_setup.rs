@@ -275,7 +275,7 @@ fn installed_hook_commands_run_this_binary_and_save_into_the_layer() {
     assert_eq!(json["result"]["saved"][0]["path"], "README.md");
 }
 
-const DOCTOR_IDS: [&str; 25] = [
+const DOCTOR_IDS: [&str; 26] = [
     "budget",
     "hooks.claude_code",
     "hooks.codex",
@@ -288,6 +288,7 @@ const DOCTOR_IDS: [&str; 25] = [
     "locks.stale",
     "native_modules",
     "procs.uninspectable",
+    "recovery.layers",
     "retry_job.installed",
     "retry_job.lingering",
     "store.base_indexes",

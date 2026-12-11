@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 const BASE: &[(&str, &str)] = &[("README.md", "hello\n"), ("src/main.rs", "fn main() {}\n")];
 
-const LAYER_STATUS_FIELDS: [&str; 16] = [
+const LAYER_STATUS_FIELDS: [&str; 18] = [
     "base",
     "budget",
     "checkpointed",
@@ -23,7 +23,9 @@ const LAYER_STATUS_FIELDS: [&str; 16] = [
     "layer",
     "not_on_disk",
     "pending_checkpoint_since_ns",
+    "publish",
     "queue",
+    "recovery",
     "repo",
     "saved",
     "shape",
@@ -117,6 +119,7 @@ fn a_layer_is_created_hooked_checkpointed_synced_hibernated_and_reopened() {
             "layer",
             "layers",
             "pressure",
+            "publishes",
             "queue",
             "recovery",
             "retry_job",
@@ -147,12 +150,7 @@ fn a_layer_is_created_hooked_checkpointed_synced_hibernated_and_reopened() {
         ["charged", "entries", "items", "unrecorded"]
     );
     assert_eq!(status["trash"]["unrecorded"], 0);
-    for field in [
-        "behind",
-        "conflicts",
-        "dependency_trees",
-        "ignored_new_paths",
-    ] {
+    for field in ["behind", "dependency_trees", "ignored_new_paths"] {
         assert!(
             status["unavailable"][field].is_string(),
             "{field} is listed as unavailable"
@@ -455,7 +453,7 @@ fn without_json_success_is_text_on_stdout_and_an_error_is_text_on_stderr() {
     assert_eq!(ok.exit, 0);
     assert!(ok.stdout.starts_with("0 Layers"), "{}", ok.stdout);
     assert!(serde_json::from_str::<Value>(&ok.stdout).is_err());
-    let failed = root.human(&["publish"], root.dir.path());
+    let failed = root.human(&["publish", "--update"], root.dir.path());
     assert_eq!(failed.exit, 1);
     assert!(failed.stdout.is_empty());
     assert!(
@@ -482,6 +480,13 @@ fn help_and_version_answer_in_the_contract() {
     }
     assert_eq!(
         commands.iter().find(|c| c["name"] == "publish").unwrap()["built"],
+        true
+    );
+    assert_eq!(
+        commands
+            .iter()
+            .find(|c| c["name"] == "layer update")
+            .unwrap()["built"],
         false
     );
     let version = root.run(&["version"]);
