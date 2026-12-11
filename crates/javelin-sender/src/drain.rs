@@ -65,6 +65,7 @@ pub(crate) enum Prepared {
     Send {
         item: PublishItem,
         was_sent: bool,
+        action: ActionId,
     },
     /// Its log is not on the node through its checkpoint yet.
     Waiting,
@@ -421,7 +422,7 @@ impl Shared {
             Some(_) => {
                 if let Some(parked) = self.queue.parked_why(ItemName::Layer(layer))? {
                     if item.sent {
-                        return self.freeze(&lock, layer, item);
+                        return self.freeze(&lock, layer, item, request.action);
                     }
                     self.queue
                         .park(&lock, name, &Why::behind_parked_log(&parked))?;
@@ -432,12 +433,22 @@ impl Shared {
                 return Ok(Prepared::Waiting);
             }
         }
-        self.freeze(&lock, layer, item)
+        self.freeze(&lock, layer, item, request.action)
     }
 
-    fn freeze(&self, lock: &FileLock, layer: LayerId, item: PublishItem) -> io::Result<Prepared> {
+    fn freeze(
+        &self,
+        lock: &FileLock,
+        layer: LayerId,
+        item: PublishItem,
+        action: ActionId,
+    ) -> io::Result<Prepared> {
         let (item, was_sent) = self.queue.mark_sent(lock, layer, item)?;
-        Ok(Prepared::Send { item, was_sent })
+        Ok(Prepared::Send {
+            item,
+            was_sent,
+            action,
+        })
     }
 
     /// Sends one frozen Publish from `prepare_publish`. A request already sent (by a killed
@@ -574,7 +585,8 @@ mod tests {
         let (_dir, shared, node, layer) = frozen_ahead_of_its_log();
         let diverged = Why::new(ParkReason::LayerDiverged, "layer_diverged", "other records");
         shared.park(ItemName::Layer(layer), &diverged).unwrap();
-        let Prepared::Send { item, was_sent } = shared.prepare_publish(layer, None).unwrap() else {
+        let Prepared::Send { item, was_sent, .. } = shared.prepare_publish(layer, None).unwrap()
+        else {
             panic!("a sent request is resolved, not held back")
         };
         // The node answers log_behind and the log can't advance: the Publish leaves the

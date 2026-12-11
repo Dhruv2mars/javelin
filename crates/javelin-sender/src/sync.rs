@@ -122,7 +122,7 @@ fn drain_pass(shared: &Shared, parts: &Parts, only: Option<&Targets>) -> io::Res
             continue;
         }
         match shared.prepare_publish(layer, expect)? {
-            Prepared::Send { item, was_sent } => {
+            Prepared::Send { item, was_sent, .. } => {
                 match shared.publish(&*route.node, layer, &item, was_sent) {
                     Ok(PublishSent::InFlight | PublishSent::Waiting) => {}
                     Ok(_) => pass.progressed = true,
