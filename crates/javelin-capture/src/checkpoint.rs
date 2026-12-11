@@ -24,7 +24,7 @@ use crate::{
     Result,
     journal::{ChangeSource, Coverage},
     lock::{LockRef, SaveLock, claim_dirty, clear_claimed, dirty_since},
-    scan::{Layer, Report, Session, Target, repo_paths},
+    scan::{Layer, Report, Session, Target, keep_unread, repo_paths},
     sink::SaveSink,
     stat::now_ns,
 };
@@ -35,6 +35,8 @@ const FINISHER_LOCK: &str = "checkpoint.lock";
 pub const JOURNAL_FLUSH_BUDGET: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
+// Returned once per checkpoint and matched at once: boxing the report would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Checkpoint {
     /// Capture is complete and the log is flushed through `position`.
     Complete { position: Position, report: Report },
@@ -130,6 +132,17 @@ pub fn checkpoint(
     }
     session.reconcile(sink, Target::Paths(&paths), true)?;
     let report = session.close(sink, true)?;
+    let unread = report.unread();
+    if keep_unread(dirs, &unread)? {
+        // A file it couldn't read yet: not complete. The full scan of the finisher waits out
+        // the read windows.
+        drop(session);
+        let since = mark_pending(control)?;
+        if let Some(source) = source {
+            source.commit()?;
+        }
+        return Ok(Checkpoint::PendingCapture { since });
+    }
     let position = sink.checkpoint(&session.lock)?;
     session.checkpointed(position)?;
     drop(session);
@@ -152,7 +165,12 @@ pub fn finish_pending(layer: Layer<'_>, sink: &mut dyn SaveSink) -> Result<Optio
         return Ok(None);
     }
     let (report, position) = full(layer, sink, true, None)?;
-    Ok(position.map(|position| Checkpoint::Complete { position, report }))
+    let Some(position) = position else {
+        // Some file is still unread; it is queued and the mark stays for the next invocation.
+        let since = pending_since(control)?.unwrap_or(0);
+        return Ok(Some(Checkpoint::PendingCapture { since }));
+    };
+    Ok(Some(Checkpoint::Complete { position, report }))
 }
 
 /// The stat scan of the whole Layer behind [`crate::scan::scan_layer`]. A pending checkpoint
@@ -182,7 +200,12 @@ fn full<'a>(
     claim_dirty(control)?;
     let mut session = Session::open(layer, lock, sink)?;
     session.reconcile(sink, Target::All, true)?;
+    session.read_again(sink, true)?;
     let report = session.close(sink, true)?;
+    if keep_unread(layer.dirs, &report.unread())? {
+        // Incomplete: the pending mark and the claimed dirty mark both stay.
+        return Ok((report, None));
+    }
     let position = if checkpoint || pending_since(control)?.is_some() {
         let position = sink.checkpoint(&session.lock)?;
         session.checkpointed(position)?;

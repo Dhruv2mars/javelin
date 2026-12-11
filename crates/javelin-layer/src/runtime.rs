@@ -26,7 +26,8 @@ use javelin_model::{ErrorCode, LayerId, RepoPath};
 use javelin_sender::{QueueFolder, SenderPaths};
 
 use crate::{
-    Error, Result, base::MappedBase, kill, pressure::RuntimePressure, rebuild, sink::LogSink,
+    Error, Result, base::MappedBase, kill, outside::Scoped, pressure::RuntimePressure, rebuild,
+    sink::LogSink,
 };
 
 /// Where the sender's files are on a machine: all in the machine folder, beside the queue.
@@ -174,7 +175,22 @@ impl Runtime {
     pub fn materialize(&self, id: &LayerId) -> Result<Materialized> {
         self.enter(id)?;
         let mut pressure = self.pressure(Some(*id));
-        Ok(self.repo.materialize(id, &mut pressure)?)
+        let materialized = self.repo.materialize(id, &mut pressure)?;
+        let record = self.repo.layer(id)?;
+        if record.state == LayerState::Live {
+            self.write_marker(&self.paths(id).folder, &record)?;
+        }
+        Ok(materialized)
+    }
+
+    /// The marker at a sparse Layer's root, saying how many paths are not on disk (vcs.md
+    /// section 4, "Agents are never misled silently").
+    pub(crate) fn write_marker(&self, folder: &Path, record: &LayerRecord) -> Result<()> {
+        if !record.scope.is_full() {
+            let index = self.repo.bases().index(record.base)?;
+            scope::write_marker(folder, index.entries().saturating_sub(record.entries))?;
+        }
+        Ok(())
     }
 
     /// Runs first in every operation: the machine's own recovery, then this Layer's: an
@@ -343,13 +359,7 @@ impl Runtime {
         fs::rename(&partial, &paths.folder)?;
         javelin_os::flush_dir(paths.dir())?;
         kill::point("rebuild:renamed");
-        if !record.scope.is_full() {
-            let index = self.repo.bases().index(record.base)?;
-            scope::write_marker(
-                &paths.folder,
-                index.entries().saturating_sub(record.entries),
-            )?;
-        }
+        self.write_marker(&paths.folder, record)?;
         record.state = LayerState::Live;
         record.write(&paths.record())?;
         Ok(())
@@ -406,13 +416,18 @@ impl Runtime {
         }
     }
 
+    /// The scope capture works with in `ctx`'s own folder, widened by each save outside it.
+    pub(crate) fn scoped<'a>(&'a self, ctx: &'a Ctx) -> Scoped<'a> {
+        Scoped::new(self, &ctx.paths, &ctx.dirs.folder, &ctx.record.scope)
+    }
+
     fn capture_hook(&self, ctx: &Ctx, files: &[PathBuf]) -> Result<Hook> {
         let base = self.base(ctx)?;
-        let scope = &ctx.record.scope;
-        let in_scope = |path: &RepoPath| scope.in_scope(path);
+        let scoped = self.scoped(ctx);
+        let in_scope = scoped.in_scope();
         let layer =
             javelin_capture::Layer::new(&ctx.dirs, &base, &self.settings).with_scope(&in_scope);
-        let mut sink = self.sink(ctx);
+        let mut sink = scoped.sink(self.sink(ctx));
         Ok(hook::on_paths(layer, &mut sink, files)?)
     }
 
@@ -447,11 +462,11 @@ impl Runtime {
         let ctx = self.enter(id)?;
         self.require_live(&ctx)?;
         let base = self.base(&ctx)?;
-        let scope = &ctx.record.scope;
-        let in_scope = |path: &RepoPath| scope.in_scope(path);
+        let scoped = self.scoped(&ctx);
+        let in_scope = scoped.in_scope();
         let layer =
             javelin_capture::Layer::new(&ctx.dirs, &base, &self.settings).with_scope(&in_scope);
-        let mut sink = self.sink(&ctx);
+        let mut sink = scoped.sink(self.sink(&ctx));
         Ok(hook::on_command(layer, &mut sink, source)?)
     }
 
@@ -467,11 +482,11 @@ impl Runtime {
         let ctx = self.enter(id)?;
         self.require_live(&ctx)?;
         let base = self.base(&ctx)?;
-        let scope = &ctx.record.scope;
-        let in_scope = |path: &RepoPath| scope.in_scope(path);
+        let scoped = self.scoped(&ctx);
+        let in_scope = scoped.in_scope();
         let layer =
             javelin_capture::Layer::new(&ctx.dirs, &base, &self.settings).with_scope(&in_scope);
-        let mut sink = self.sink(&ctx);
+        let mut sink = scoped.sink(self.sink(&ctx));
         if needs_finisher(&ctx.dirs.control)?
             && let Some(done) = finish_pending(layer, &mut sink)?
         {
@@ -496,11 +511,11 @@ impl Runtime {
         let ctx = self.enter(id)?;
         self.require_live(&ctx)?;
         let base = self.base(&ctx)?;
-        let scope = &ctx.record.scope;
-        let in_scope = |path: &RepoPath| scope.in_scope(path);
+        let scoped = self.scoped(&ctx);
+        let in_scope = scoped.in_scope();
         let layer =
             javelin_capture::Layer::new(&ctx.dirs, &base, &self.settings).with_scope(&in_scope);
-        let mut sink = self.sink(&ctx);
+        let mut sink = scoped.sink(self.sink(&ctx));
         Ok(javelin_capture::release(layer, &mut sink, target)?)
     }
 

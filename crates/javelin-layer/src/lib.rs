@@ -22,6 +22,7 @@ mod error;
 mod kill;
 mod logs;
 mod ops;
+mod outside;
 mod pressure;
 pub mod rebuild;
 mod runtime;

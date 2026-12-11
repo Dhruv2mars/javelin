@@ -5,8 +5,26 @@
 //! cloned into the control folder between two stats of the original. A clone shares the
 //! file's blocks at one instant and is serialized against write calls, so it holds a state
 //! the file really had; the two equal stats prove no write began in between, so that state
-//! belongs to the recorded stat. Elsewhere the file is read between two stats, retried when
-//! they differ, and reported uncertain after three tries.
+//! belongs to the recorded stat.
+//!
+//! Elsewhere the file is read between two stats, and equal stats alone prove nothing: a
+//! same-size overwrite inside one timestamp tick (NTFS, ext4 before multigrain timestamps)
+//! leaves size, mtime, ctime and inode as they were. So a read counts only when no write can
+//! have overlapped it:
+//! - Exclusive: the open itself shuts writers out for the read. Linux takes a read lease,
+//!   which the kernel grants only while no one has the file open for writing (a shared
+//!   writable mapping counts) and which makes a later open for writing wait until the lease
+//!   is gone. Windows opens without FILE_SHARE_WRITE, which fails while a handle with write
+//!   access exists and refuses new ones until this handle closes. Two equal stats around the
+//!   read then suffice.
+//! - Otherwise (no lease: network volumes, files another user owns, a writer holding the
+//!   file open; macOS without clones), the timestamp rule of [`unsettled_until`]: the
+//!   file's newest timestamp must be [`READ_WINDOW_NS`] older than the clock read before
+//!   the first stat. A younger file is `Unsettled`: not read now, kept dirty, read again
+//!   once the window has passed.
+//!
+//! A file whose stats differ around three tries in a row is reported uncertain; a Windows file
+//! a writer holds open stays uncertain until the writer closes it.
 
 use std::{
     borrow::Cow,
@@ -23,6 +41,11 @@ use crate::stat::{self, Kind, Stat};
 
 /// Reads of one file before it is reported uncertain.
 pub const ATTEMPTS: usize = 3;
+/// Without a clone or an exclusive open, how much older than the clock a file's newest
+/// timestamp must be before a read of it counts. It must exceed the volume's timestamp
+/// granularity (about 1 to 16 ms for kernel clock ticks, 1 s on HFS+, 2 s on FAT) plus the
+/// longest a single write call stays in progress.
+pub const READ_WINDOW_NS: i64 = 3_000_000_000;
 /// Snapshots up to this size are held in memory; larger ones stay a private file in the
 /// control folder until they are saved or stashed.
 const IN_MEMORY: u64 = 4 << 20;
@@ -94,8 +117,21 @@ pub(crate) enum Taken {
     Gone,
     /// Now a folder, a socket or a device: not a file to save.
     NotFile,
-    /// Kept changing for every attempt.
+    /// Kept changing for every attempt, or a writer kept it open (Windows).
     Unstable,
+    /// Written too recently to be read without a clone or an exclusive open; it can be read
+    /// from `at` (nanoseconds since the epoch) on.
+    Unsettled {
+        at: i64,
+    },
+}
+
+/// What one read attempt found.
+enum Attempt {
+    Done(Snapshot),
+    /// It changed while being read, or a writer holds it: try again.
+    Retry,
+    Unsettled(i64),
 }
 
 fn gone(error: &io::Error) -> bool {
@@ -139,6 +175,8 @@ fn file_mode(stat: &Stat, known: Option<Mode>) -> Mode {
 /// Takes the content of `full`. `scratch` is a folder on the same volume for clones.
 pub(crate) fn take(full: &Path, scratch: &Path, known: Option<Mode>) -> io::Result<Taken> {
     for _ in 0..ATTEMPTS {
+        // Read before the first stat: the timestamp rule compares the file with it.
+        let now = stat::now_ns();
         let (kind, before) = match stat::lstat(full) {
             Ok(found) => found,
             Err(error) if gone(&error) => return Ok(Taken::Gone),
@@ -164,9 +202,10 @@ pub(crate) fn take(full: &Path, scratch: &Path, known: Option<Mode>) -> io::Resu
                     }));
                 }
             }
-            Kind::File => match read_file(full, scratch, before, file_mode(&before, known)) {
-                Ok(Some(snapshot)) => return Ok(Taken::Snap(snapshot)),
-                Ok(None) => {}
+            Kind::File => match read_file(full, scratch, before, file_mode(&before, known), now) {
+                Ok(Attempt::Done(snapshot)) => return Ok(Taken::Snap(snapshot)),
+                Ok(Attempt::Retry) => {}
+                Ok(Attempt::Unsettled(at)) => return Ok(Taken::Unsettled { at }),
                 Err(error) if gone(&error) => return Ok(Taken::Gone),
                 Err(error) => return Err(error),
             },
@@ -184,12 +223,13 @@ fn read_file(
     scratch: &Path,
     before: Stat,
     mode: Mode,
-) -> io::Result<Option<Snapshot>> {
+    now: i64,
+) -> io::Result<Attempt> {
     if !CLONE_UNSUPPORTED.load(Ordering::Relaxed) {
         let clone = Scratch::new(scratch)?;
         if clone_file(full, clone.path())? {
             if !unchanged(full, before) {
-                return Ok(None);
+                return Ok(Attempt::Retry);
             }
             // The clone is private now: nothing can change it while it is read.
             let (content, size, data) = if before.size <= IN_MEMORY {
@@ -204,9 +244,9 @@ fn read_file(
                 (content, size, Data::File(clone))
             };
             if size != before.size {
-                return Ok(None);
+                return Ok(Attempt::Retry);
             }
-            return Ok(Some(Snapshot {
+            return Ok(Attempt::Done(Snapshot {
                 stat: before,
                 mode,
                 content,
@@ -216,19 +256,129 @@ fn read_file(
         }
         CLONE_UNSUPPORTED.store(true, Ordering::Relaxed);
     }
+    let Some((file, exclusive)) = open_to_read(full)? else {
+        return Ok(Attempt::Retry);
+    };
+    let window = (!exclusive).then_some(now);
+    read_open(
+        file,
+        scratch,
+        before,
+        mode,
+        window,
+        &mut |file| match file {
+            Some(file) => stat::of_file(file).map(Some),
+            None => Ok(match stat::lstat(full) {
+                Ok((Kind::File, after)) => Some(after),
+                _ => None,
+            }),
+        },
+    )
+}
+
+/// When a file with this stat can be read without a clone or an exclusive open, if not yet.
+///
+/// Sound because a write call sets mtime and ctime from the volume's clock as it starts,
+/// rounded down by at most the granularity G. With `now` read before the first stat and the
+/// newest timestamp at most `now - W`:
+/// - a write that starts after the first stat stamps at least `now - G`, which is newer than
+///   the stat's timestamps when W > G, so the second stat differs and the read is retried;
+/// - a write already running at the first stat started at least W - G ago.
+///
+/// So it assumes G < W, no single write call running longer than W - G, a volume clock no
+/// more than W - G behind this machine's (a network volume stamps with its server's), and no
+/// backward clock step during the read. Setting mtime back (touch -d) also sets ctime to now,
+/// so the newest timestamp can't be faked old.
+pub(crate) fn unsettled_until(stat: &Stat, now: i64) -> Option<i64> {
+    let at = stat.mtime.max(stat.ctime).saturating_add(READ_WINDOW_NS);
+    (at > now).then_some(at)
+}
+
+/// Opens a file to read it, and says whether the open keeps writers out (see the module
+/// docs). `None`: a writer holds it and that can't be worked around here (Windows).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_to_read(full: &Path) -> io::Result<Option<(File, bool)>> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    /// fcntl's F_SETSIG (asm-generic; x86_64 and aarch64 use it). libc doesn't export it.
+    const F_SETSIG: libc::c_int = 10;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(full)
+    {
+        Ok(file) => file,
+        // Swapped for a symlink between the stat and the open.
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let fd = file.as_raw_fd();
+    // A writer that opens the file while the lease is held waits for it, and the kernel
+    // signals the lease holder. The default signal, SIGIO, would kill this process; SIGURG is
+    // ignored unless a handler is installed. Without it the lease isn't taken.
+    // SAFETY: fd is open for the life of `file`; F_SETSIG takes a signal number.
+    if unsafe { libc::fcntl(fd, F_SETSIG, libc::SIGURG) } != 0 {
+        return Ok(Some((file, false)));
+    }
+    // Refused (EAGAIN) while anyone has the file open for writing; unsupported (EINVAL) on
+    // network volumes; refused (EACCES) for a file another user owns. Released at close.
+    // SAFETY: fd is open for the life of `file`; F_SETLEASE takes a lease type.
+    let leased = unsafe { libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) } == 0;
+    Ok(Some((file, leased)))
+}
+
+#[cfg(windows)]
+fn open_to_read(full: &Path) -> io::Result<Option<(File, bool)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_DELETE: u32 = 0x4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // No FILE_SHARE_WRITE: the open fails while a handle with write access exists, and no
+    // such handle can be opened until this one closes. NTFS may not move a file's timestamps
+    // while a writer keeps its handle, so the timestamp rule is never used here.
+    match OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(full)
+    {
+        Ok(file) => Ok(Some((file, true))),
+        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+fn open_to_read(full: &Path) -> io::Result<Option<(File, bool)>> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    let mut file = match options.open(full) {
-        Ok(file) => file,
+    match options.open(full) {
+        Ok(file) => Ok(Some((file, false))),
         // Swapped for a symlink between the stat and the open.
         #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if stat::of_file(&file)? != before {
-        return Ok(None);
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads an open file between two looks at its stat: `look(Some(file))` is the open file's,
+/// `look(None)` the path's afterwards. `window`: the clock before the first stat, when the
+/// open doesn't keep writers out and the timestamp rule applies.
+fn read_open(
+    mut file: File,
+    scratch: &Path,
+    before: Stat,
+    mode: Mode,
+    window: Option<i64>,
+    look: &mut dyn FnMut(Option<&File>) -> io::Result<Option<Stat>>,
+) -> io::Result<Attempt> {
+    if let Some(now) = window
+        && let Some(at) = unsettled_until(&before, now)
+    {
+        return Ok(Attempt::Unsettled(at));
+    }
+    if look(Some(&file))? != Some(before) {
+        return Ok(Attempt::Retry);
     }
     let (content, size, data) = if before.size <= IN_MEMORY {
         let mut bytes = Vec::with_capacity(before.size as usize);
@@ -244,10 +394,10 @@ fn read_file(
         let (content, size) = hash_reader(&mut file, Some(&mut out))?;
         (content, size, Data::File(copy))
     };
-    if size != before.size || !unchanged(full, before) {
-        return Ok(None);
+    if size != before.size || look(None)? != Some(before) {
+        return Ok(Attempt::Retry);
     }
-    Ok(Some(Snapshot {
+    Ok(Attempt::Done(Snapshot {
         stat: before,
         mode,
         content,
@@ -377,6 +527,78 @@ mod tests {
         ));
         // Clones are removed once read.
         assert_eq!(fs::read_dir(&scratch).map_or(0, |d| d.count()), 0);
+    }
+
+    /// A writer whose timestamps don't move: every look at the stat gives the same answer, and
+    /// between the open and the read the second half of the file is overwritten, as a
+    /// same-size overwrite inside one timestamp tick does.
+    #[test]
+    fn equal_stats_around_a_read_vouch_only_for_a_settled_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let path = dir.path().join("f");
+        const SIZE: usize = 4096;
+        let reset = || fs::write(&path, vec![b'a'; SIZE]).unwrap();
+        let now = 1_700_000_000_000_000_000_i64;
+        let young = Stat {
+            size: SIZE as u64,
+            mtime: now - 1_000_000,
+            ctime: now - 1_000_000,
+            ino: 1,
+            mode: 0o100644,
+        };
+        let read = |stat: Stat, tear: bool, window: Option<i64>| {
+            let mut look = |file: Option<&File>| {
+                if file.is_some() && tear {
+                    let mut writer = OpenOptions::new().write(true).open(&path)?;
+                    std::io::Seek::seek(&mut writer, std::io::SeekFrom::Start(SIZE as u64 / 2))?;
+                    writer.write_all(&[b'b'; SIZE / 2])?;
+                }
+                Ok(Some(stat))
+            };
+            read_open(
+                File::open(&path).unwrap(),
+                &scratch,
+                stat,
+                Mode::File,
+                window,
+                &mut look,
+            )
+            .unwrap()
+        };
+        // Equal stats alone, the rule before the timestamp check: the torn state is taken.
+        reset();
+        let Attempt::Done(torn) = read(young, true, None) else {
+            panic!("equal stats accept the read")
+        };
+        let bytes = torn.bytes().unwrap();
+        assert!(bytes.contains(&b'a') && bytes.contains(&b'b'));
+        // The timestamp rule refuses a file this young before reading it, and says when it can.
+        reset();
+        assert!(matches!(
+            read(young, true, Some(now)),
+            Attempt::Unsettled(at) if at == young.mtime + READ_WINDOW_NS
+        ));
+        assert_eq!(fs::read(&path).unwrap(), vec![b'a'; SIZE]);
+        // A ctime younger than mtime counts too: setting mtime back can't fake an old file.
+        let backdated = Stat {
+            mtime: now - 10 * READ_WINDOW_NS,
+            ..young
+        };
+        assert!(matches!(
+            read(backdated, false, Some(now)),
+            Attempt::Unsettled(_)
+        ));
+        // Old enough: any write after the first stat would have moved the timestamps.
+        let settled = Stat {
+            mtime: now - READ_WINDOW_NS,
+            ctime: now - READ_WINDOW_NS,
+            ..young
+        };
+        let Attempt::Done(whole) = read(settled, false, Some(now)) else {
+            panic!("a settled file is read")
+        };
+        assert_eq!(&*whole.bytes().unwrap(), vec![b'a'; SIZE].as_slice());
     }
 
     #[test]
