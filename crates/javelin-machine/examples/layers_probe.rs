@@ -2,7 +2,7 @@
 //! holding the folder given. Run by `tools/vcs-probes/layers.sh` in release mode. Prints one
 //! `name key=value ...` line per measurement.
 //!
-//! layers_probe DIR [--files 100000] [--creates 100] [--ready 20]
+//! layers_probe DIR [--files 100000] [--creates 100] [--ready 20] [--burst CREATES]
 //! layers_probe --lookup INDEX COUNT   (internal: measures lookups in a fresh process)
 
 use std::{
@@ -119,12 +119,14 @@ impl Rng {
     }
 }
 
+/// About 10 files per folder, as in real repos: 100k files make about 110k entries.
 fn repo_path(i: usize) -> String {
+    let leaf = i / 10;
     format!(
-        "pkg{}/src/mod{}/sub{}/file{i}.ts",
-        i % 50,
-        (i / 50) % 40,
-        (i / 2000) % 10
+        "d{}/m{}/l{}/file{i}.ts",
+        leaf % 20,
+        (leaf / 20) % 25,
+        leaf / 500
     )
 }
 
@@ -215,6 +217,7 @@ fn main() {
     };
     let files = flag("--files", 100_000);
     let creates = flag("--creates", 100);
+    let burst = flag("--burst", creates);
     let ready_runs = flag("--ready", 20);
     let scratch = tempfile::tempdir_in(&dir).unwrap();
     let root = scratch.path().join("javelin");
@@ -270,10 +273,10 @@ fn main() {
     );
     drop(content);
     machine.budget().set_total(u64::MAX / 4).unwrap();
-    // A scope of about 10k entries: 5 of the 50 packages.
+    // A scope of about 10k entries: 2 of the 20 top folders of a 100k-file base.
     let scope = Scope::Sparse {
-        prefixes: (0..5)
-            .map(|p| RepoPath::parse(&format!("pkg{p}")).unwrap())
+        prefixes: (0..2)
+            .map(|p| RepoPath::parse(&format!("d{p}")).unwrap())
             .collect(),
     };
     let full = if report.tier == Tier::Clone {
@@ -351,63 +354,65 @@ fn main() {
             .unwrap();
     }
 
-    // Creates at once: every create and materialize on its own thread; the probe runs
-    // throughout, every 50 ms.
-    let stop = Arc::new(AtomicBool::new(false));
-    let samples = Arc::new(Mutex::new(Vec::new()));
-    let prober = std::thread::spawn({
-        let (stop, samples, layout) = (stop.clone(), samples.clone(), layout.clone());
-        move || {
-            while !stop.load(Ordering::Relaxed) {
-                let sample = javelin_machine::probe(&layout).unwrap();
-                samples.lock().unwrap().push(sample.latency);
-                std::thread::sleep(Duration::from_millis(50));
+    if burst > 0 {
+        // Creates at once: every create and materialize on its own thread; the probe runs
+        // throughout, every 50 ms.
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let prober = std::thread::spawn({
+            let (stop, samples, layout) = (stop.clone(), samples.clone(), layout.clone());
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let sample = javelin_machine::probe(&layout).unwrap();
+                    samples.lock().unwrap().push(sample.latency);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
-        }
-    });
-    let started = Instant::now();
-    let workers: Vec<_> = (0..creates)
-        .map(|_| {
-            let (repo, mut aside, full) = (repo.clone(), aside.clone(), full.clone());
-            std::thread::spawn(move || {
-                let t = Instant::now();
-                let created = repo
-                    .create(
-                        CreateOptions {
-                            scope: full,
-                            ..CreateOptions::default()
-                        },
-                        &mut aside,
-                    )
-                    .unwrap();
-                let returned = t.elapsed();
-                let done = repo.materialize(&created.id, &mut aside).unwrap();
-                (created.id, returned, t.elapsed(), done.waited)
+        });
+        let started = Instant::now();
+        let workers: Vec<_> = (0..burst)
+            .map(|_| {
+                let (repo, mut aside, full) = (repo.clone(), aside.clone(), full.clone());
+                std::thread::spawn(move || {
+                    let t = Instant::now();
+                    let created = repo
+                        .create(
+                            CreateOptions {
+                                scope: full,
+                                ..CreateOptions::default()
+                            },
+                            &mut aside,
+                        )
+                        .unwrap();
+                    let returned = t.elapsed();
+                    let done = repo.materialize(&created.id, &mut aside).unwrap();
+                    (created.id, returned, t.elapsed(), done.waited)
+                })
             })
-        })
-        .collect();
-    let mut returned = Vec::new();
-    let mut ready = Vec::new();
-    for worker in workers {
-        let (id, r, done, _) = worker.join().unwrap();
-        returned.push(r);
-        ready.push(done);
-        closed.push(id);
+            .collect();
+        let mut returned = Vec::new();
+        let mut ready = Vec::new();
+        for worker in workers {
+            let (id, r, done, _) = worker.join().unwrap();
+            returned.push(r);
+            ready.push(done);
+            closed.push(id);
+        }
+        let all_ready = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        prober.join().unwrap();
+        let mut probe = samples.lock().unwrap().clone();
+        let limits = javelin_machine::LimitsFile::load(&layout).unwrap().limits;
+        println!(
+            "creates_at_once n={burst} clone_limit={} all_ready_ms={} return_p95_ms={} ready_p50_ms={} ready_p95_ms={}",
+            limits.clones,
+            ms(all_ready),
+            ms(percentile(&mut returned, 95)),
+            ms(percentile(&mut ready, 50)),
+            ms(percentile(&mut ready, 95))
+        );
+        println!("probe_during_creates {}", stats(&mut probe));
     }
-    let all_ready = started.elapsed();
-    stop.store(true, Ordering::Relaxed);
-    prober.join().unwrap();
-    let mut probe = samples.lock().unwrap().clone();
-    let limits = javelin_machine::LimitsFile::load(&layout).unwrap().limits;
-    println!(
-        "creates_at_once n={creates} clone_limit={} all_ready_ms={} return_p95_ms={} ready_p50_ms={} ready_p95_ms={}",
-        limits.clones,
-        ms(all_ready),
-        ms(percentile(&mut returned, 95)),
-        ms(percentile(&mut ready, 50)),
-        ms(percentile(&mut ready, 95))
-    );
-    println!("probe_during_creates {}", stats(&mut probe));
     let t = Instant::now();
     drop(scratch);
     println!("cleanup ms={}", ms(t.elapsed()));
