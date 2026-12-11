@@ -147,14 +147,23 @@ fn the_recorded_mac_run_misses_the_scoped_ready_target() {
     assert_eq!(code, 1);
     assert_eq!(report["summary"]["exit_code"], 1);
     let s = statuses(&report);
-    // The real misses of this Mac stay misses: the 11k-entry scope at 165 ms and the 100k-path
-    // index load at 30.34 ms. The full Layer (1308 ms) passes, the journal read is reported.
+    // The real misses of this Mac stay misses: the 11k-entry scope at 165 ms, the 100k-path
+    // index load at 30.34 ms and the runtime's hibernate at 11.2 s. The full Layer (1308 ms)
+    // passes, the journal read is reported.
     assert_eq!(s["ready_scope_p95"], "miss");
     assert_eq!(s["hook_index_100k_p95"], "miss");
+    assert_eq!(s["hibernate_p95"], "miss");
+    assert_eq!(s["hibernate_to_stub_p95"], "reported");
+    assert_eq!(s["hook_runtime_p95"], "pass");
+    assert_eq!(s["status_p95"], "pass");
+    assert_eq!(s["reopen_p95"], "pass");
+    assert_eq!(s["reopen_p95_linux"], "skipped");
+    assert_eq!(s["save_to_node_runtime_p95"], "pass");
+    assert_eq!(s["runtime_checkpoint_p95"], "reported");
     assert_eq!(s["ready_full_p95"], "pass");
     assert_eq!(s["journal_read_p95"], "reported");
     assert_eq!(s["hook_shell_p95"], "not_measured");
-    assert_eq!(report["summary"]["miss"], 2);
+    assert_eq!(report["summary"]["miss"], 3);
     assert_eq!(report["summary"]["error"], 0);
     let not_measured = report["summary"]["not_measured"].as_u64().unwrap();
     assert!(not_measured > 0);
@@ -267,7 +276,7 @@ fn exit_2_when_a_probe_failed() {
         "macos",
     ]);
     assert_eq!(code, 2);
-    assert_eq!(statuses(&report)["hibernate_p95"], "error");
+    assert_eq!(statuses(&report)["hibernate_to_stub_p95"], "error");
     let trash = &report["probes"]
         .as_array()
         .unwrap()

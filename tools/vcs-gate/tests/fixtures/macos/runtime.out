@@ -1,0 +1,7 @@
+setup files=100000 base_build_ms=19942.73 create_ms=6.70 clone_ms=1246.67 first_checkpoint_ms=9205.16
+hook files=100000 n=100 p50_ms=21.66 p95_ms=25.86 max_ms=33.06
+status files=100000 n=100 p50_ms=0.18 p95_ms=0.20 max_ms=0.34
+checkpoint files=100000 n=10 p50_ms=452.46 p95_ms=7948.70 max_ms=7948.70
+save_to_node files=100000 n=10 p50_ms=1999.99 p95_ms=2006.86 max_ms=2006.86
+hibernate files=100000 n=5 p50_ms=10701.17 p95_ms=11154.36 max_ms=11154.36
+reopen files=100000 n=5 p50_ms=1481.19 p95_ms=1520.53 max_ms=1520.53
