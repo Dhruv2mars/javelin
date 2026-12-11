@@ -219,6 +219,39 @@ pub enum PublishOutcome {
 /// checkpoint: "not yet", once the log is sent.
 pub const LOG_BEHIND: &str = "log_behind";
 
+/// A rebase whose shared checkpoint is not the node's record at that position.
+pub const REBASE_MISMATCH: &str = "rebase_mismatch";
+
+/// A node that does not offer a call (a provided method nobody implemented).
+pub const UNSUPPORTED: &str = "unsupported";
+
+/// What the node holds of one Layer's log after a position: its frames, oldest first, and its
+/// tail.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeLog {
+    pub frames: Vec<Frame>,
+    pub tail: Tail,
+}
+
+/// What a Publish came to, as the Layer records it once the node has answered.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "settled")]
+pub enum Settled {
+    Published {
+        version: u64,
+    },
+    /// Every conflicting path, as data. The Layer stays unpublished and unchanged.
+    Conflict {
+        paths: Vec<RepoPath>,
+    },
+    /// The node refused the request with its own code (`layer_diverged`, `content_missing`,
+    /// `operation_id_reused`, a collision, ...). Nothing changed on the node.
+    Refused {
+        code: String,
+        detail: String,
+    },
+}
+
 /// Why a node call didn't produce an answer. Unreachable means `offline`, and is never a
 /// refusal: the same request is retried later.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -283,6 +316,48 @@ pub trait Node: Send + Sync {
 
     /// The outcome recorded for an action ID, or `None` if the node never received it.
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError>;
+
+    /// This device's records of a Layer that the node holds after `after`, oldest first,
+    /// totalling at most `max_bytes` (a first frame larger than that still comes alone), and
+    /// the node's tail. Unclean-start recovery reads it to append a tail the node holds beyond
+    /// the local log (vcs.md section 10, "Node reachable"); a reconnect after an offline
+    /// restart reads it to find the last checkpoint both sides hold. Another device's Layer is
+    /// refused `layer_diverged`. A read: it carries no ID.
+    fn read_log(
+        &self,
+        device: DeviceId,
+        layer: LayerId,
+        after: Position,
+        max_bytes: usize,
+    ) -> Result<NodeLog, NodeError> {
+        let _ = (device, layer, after, max_bytes);
+        Err(NodeError::refused(
+            UNSUPPORTED,
+            "this node cannot read a Layer's log back",
+        ))
+    }
+
+    /// The reconnect after an offline restart (vcs.md section 10, "Offline-suffix resend"):
+    /// the node keeps its records through `shared`, the last checkpoint both sides hold
+    /// (position and frame hash; position 0 for none), drops the rest, and appends `frames`,
+    /// which follow it. Accepted from the Layer's own device as a rebase, never
+    /// `layer_diverged`; a `shared` that is not the node's record at that position is
+    /// refused `rebase_mismatch`. Same call ID, the first result. Returns the node's tail.
+    /// How the node makes this atomic is the node round's (section 15).
+    fn rebase(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        layer: LayerId,
+        shared: Tail,
+        frames: &[Frame],
+    ) -> Result<Position, NodeError> {
+        let _ = (call, device, layer, shared, frames);
+        Err(NodeError::refused(
+            UNSUPPORTED,
+            "this node cannot rebase a Layer's log",
+        ))
+    }
 }
 
 /// Which node holds a Layer's repo. `repo` names the repo, so a sender groups one batch per

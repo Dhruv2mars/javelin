@@ -283,6 +283,11 @@ impl QueueFolder {
         read_item(&self.item(ItemName::Publish(layer)))
     }
 
+    /// A parked Publish's request, for status.
+    pub fn read_parked_publish(&self, layer: LayerId) -> io::Result<Option<PublishItem>> {
+        read_item(&self.parked_path(ItemName::Publish(layer)))
+    }
+
     /// Freezes a queued Publish before its first send: sets and flushes the "sent" mark. Under
     /// the save lock, so every drainer sends the same frozen request; `item` is the one the
     /// caller read under that same lock. A sent mark already visible may be one a killed
@@ -337,7 +342,7 @@ impl QueueFolder {
         self.park(save_lock, ItemName::Publish(layer), why)
     }
 
-    fn holds_frozen(&self, layer: LayerId, frozen: &FrozenRequest) -> io::Result<bool> {
+    pub(crate) fn holds_frozen(&self, layer: LayerId, frozen: &FrozenRequest) -> io::Result<bool> {
         Ok(self
             .read_publish(layer)?
             .is_some_and(|item| item.sent && item.request == *frozen))

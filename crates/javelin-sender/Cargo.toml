@@ -22,5 +22,10 @@ libc = "0.2.190"
 name = "sender-harness"
 path = "src/bin/sender-harness.rs"
 
+[features]
+# Kill points (src/kill.rs) for the crash tests of crates built on this one. Never in a release
+# build.
+kill-points = []
+
 [dev-dependencies]
 tempfile = "3.27.0"

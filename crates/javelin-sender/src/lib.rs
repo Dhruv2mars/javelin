@@ -21,6 +21,7 @@ mod drain;
 mod error;
 pub mod fake;
 mod hex;
+mod kill;
 mod logs;
 pub mod mock;
 mod node;
@@ -35,8 +36,8 @@ pub use error::Error;
 pub use logs::{LayerLogs, LogPositions};
 pub use node::{
     Appended, Batch, BatchResult, Change, Chunk, Entry, Frame, FrozenRequest, LOG_BEHIND,
-    LayerFrames, LayerOutcome, Node, NodeError, Nodes, OneNode, PublishOutcome, PublishRequest,
-    Registered, Route, Tail,
+    LayerFrames, LayerOutcome, Node, NodeError, NodeLog, Nodes, OneNode, PublishOutcome,
+    PublishRequest, REBASE_MISMATCH, Registered, Route, Settled, Tail, UNSUPPORTED,
 };
 pub use queue::{
     ItemName, Items, LayerItem, ParkReason, PublishItem, QueueFolder, QueuedPublish, Why,
@@ -45,4 +46,7 @@ pub use sender::{Job, JobContext, Parts, RunEnd, Sender, SenderPaths, Settings, 
 pub use start::{
     Ensured, HEARTBEAT_STALE, Launch, StartReason, ensure_running, touch_heartbeat, wake_sender,
 };
-pub use sync::{Interactive, backoff, sync_interactive, sync_os_job};
+pub use sync::{
+    Foreground, Interactive, backoff, publish_foreground, settle_sent_publishes, sync_interactive,
+    sync_os_job,
+};

@@ -12,10 +12,11 @@ use javelin_model::{ActionId, ContentId, DeviceId, ErrorCode, LayerId, Position}
 use javelin_os::FileLock;
 
 use crate::{
+    kill,
     logs::LayerLogs,
     node::{
         Appended, Batch, BatchResult, Chunk, LOG_BEHIND, LayerFrames, Node, NodeError,
-        PublishOutcome,
+        PublishOutcome, Settled, Tail,
     },
     queue::{ItemName, ParkReason, PublishItem, QueueFolder, Why},
 };
@@ -220,6 +221,26 @@ impl Shared {
                 Err(error) => return Err(self.on_node_error(error, &all)),
             }
         }
+        // A Layer that restarted uncleanly while the node was unreachable resends its local
+        // suffix as a rebase first (vcs.md section 10); plain batches follow from its new tail.
+        for target in targets.iter_mut().filter(|t| !t.done) {
+            if !self.logs.resend_pending(target.layer)? {
+                continue;
+            }
+            match self.reconnect(node, target.layer) {
+                Ok(through) => {
+                    target.acked = through;
+                    progressed = true;
+                }
+                Err(SendError::Node(NodeError::Refused { code, detail })) => {
+                    self.park_refused(target.layer, &code, detail)?;
+                    target.done = true;
+                    progressed = true;
+                }
+                Err(SendError::Node(error)) => return Err(self.on_node_error(error, &all)),
+                Err(error) => return Err(error),
+            }
+        }
         // After a refused batch of several Layers, one Layer per batch finds the refused one.
         let mut alone = false;
         loop {
@@ -315,6 +336,88 @@ impl Shared {
             progressed |= self.finish_layer_item(target.layer)?;
         }
         Ok(progressed)
+    }
+
+    /// The reconnect after an offline restart (vcs.md section 10, "Offline-suffix resend"):
+    /// 1. find the last checkpoint whose record both the local log and the node hold, newest
+    ///    first (one read in the usual case);
+    /// 2. keep what the node holds after it that the local log does not ("Local log wins":
+    ///    it is never spliced into the Layer, it goes to the stash as data);
+    /// 3. send the local suffix after it as a rebase, then record the node's tail exactly.
+    ///
+    /// A kill at any step leaves the resend mark, and the next contact runs it again: the
+    /// node then holds the local records, so step 2 keeps nothing new and step 3 rewrites the
+    /// same records. Returns the position the node now holds the log through.
+    pub(crate) fn reconnect(&self, node: &dyn Node, layer: LayerId) -> Result<Position, SendError> {
+        let mut hashes: Vec<ContentId> = Vec::new();
+        let mut checkpoints = Vec::new();
+        loop {
+            let after = Position(hashes.len() as u64);
+            let frames = self.logs.read_frames(layer, after, self.max_batch)?;
+            if frames.is_empty() {
+                break;
+            }
+            for frame in frames {
+                if frame.checkpoint.is_some() {
+                    checkpoints.push(frame.position);
+                }
+                hashes.push(frame.hash);
+            }
+        }
+        let local = |at: Position| {
+            at.get()
+                .checked_sub(1)
+                .and_then(|i| hashes.get(i as usize))
+                .copied()
+        };
+        let mut shared = Tail::default();
+        for &at in checkpoints.iter().rev() {
+            let read = node.read_log(self.device, layer, Position(at.get() - 1), 1)?;
+            if read
+                .frames
+                .first()
+                .is_some_and(|frame| frame.position == at && Some(frame.hash) == local(at))
+            {
+                shared = Tail {
+                    position: at,
+                    hash: local(at),
+                };
+                break;
+            }
+        }
+        let mut dropped = Vec::new();
+        let mut after = shared.position;
+        loop {
+            let read = node.read_log(self.device, layer, after, self.max_batch)?;
+            let Some(last) = read.frames.last().map(|frame| frame.position) else {
+                break;
+            };
+            for frame in read.frames {
+                if local(frame.position) != Some(frame.hash) {
+                    dropped.push(frame);
+                }
+            }
+            after = last;
+            if after >= read.tail.position {
+                break;
+            }
+        }
+        self.logs.keep_dropped(layer, &dropped)?;
+        kill::point("rebase:kept");
+        let frames = self
+            .logs
+            .read_frames(layer, shared.position, self.max_batch)?;
+        let part = LayerFrames {
+            layer,
+            expected: shared.position,
+            frames,
+        };
+        self.send_chunks(node, std::slice::from_ref(&part))?;
+        let tail = node.rebase(new_id()?, self.device, layer, shared, &part.frames)?;
+        kill::point("rebase:sent");
+        let through = tail.min(Position(shared.position.get() + part.frames.len() as u64));
+        self.logs.rebased(layer, through)?;
+        Ok(through)
     }
 
     /// One batch: the chunks it names that the node lacks, then the batch itself.
@@ -444,6 +547,8 @@ impl Shared {
         action: ActionId,
     ) -> io::Result<Prepared> {
         let (item, was_sent) = self.queue.mark_sent(lock, layer, item)?;
+        // The frozen request is durable; nothing has gone out yet.
+        kill::point("publish:frozen");
         Ok(Prepared::Send {
             item,
             was_sent,
@@ -472,9 +577,22 @@ impl Shared {
             }
             node.publish(self.device, &item.request)
         })();
+        // The node has answered (or not); nothing about it is recorded yet.
+        kill::point("publish:sent");
         let frozen = &item.request;
-        let settle = |why: Option<Why>| -> io::Result<bool> {
+        // Only while the queue still holds this exact request: a late answer never touches a
+        // newer one. The answer is recorded before the item goes, so a kill in between is
+        // resolved again by action ID.
+        let settle = |why: Option<Why>, answer: Option<Settled>| -> io::Result<bool> {
             let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+            if !self.queue.holds_frozen(layer, frozen)? {
+                return Ok(false);
+            }
+            if let Some(answer) = &answer {
+                kill::point("publish:answered");
+                self.logs.publish_settled(layer, &request, answer)?;
+                kill::point("publish:recorded");
+            }
             match why {
                 None => self.queue.remove_publish_if(&lock, layer, frozen),
                 Some(why) => self.queue.park_publish_if(&lock, layer, frozen, &why),
@@ -482,22 +600,26 @@ impl Shared {
         };
         let settled = |done: bool, sent: PublishSent| if done { sent } else { PublishSent::Gone };
         match outcome {
-            Ok(PublishOutcome::Published { .. }) => {
-                Ok(settled(settle(None)?, PublishSent::Published))
-            }
+            Ok(PublishOutcome::Published { version }) => Ok(settled(
+                settle(None, Some(Settled::Published { version }))?,
+                PublishSent::Published,
+            )),
             Ok(PublishOutcome::Conflict { paths }) => {
                 let mut why = Why::new(
                     ParkReason::Conflict,
                     ErrorCode::Conflict.as_str(),
                     "Publish conflicts",
                 );
-                why.conflicts = paths;
-                Ok(settled(settle(Some(why))?, PublishSent::Conflict))
+                why.conflicts = paths.clone();
+                Ok(settled(
+                    settle(Some(why), Some(Settled::Conflict { paths }))?,
+                    PublishSent::Conflict,
+                ))
             }
             Ok(PublishOutcome::InFlight) => Ok(PublishSent::InFlight),
             Err(NodeError::Unauthorized(detail)) => {
                 let why = Why::new(ParkReason::Unauthorized, "unauthorized", detail.clone());
-                settle(Some(why))?;
+                settle(Some(why), None)?;
                 Err(SendError::Node(NodeError::Unauthorized(detail)))
             }
             Err(NodeError::Refused { code, .. })
@@ -519,8 +641,17 @@ impl Shared {
                 Ok(PublishSent::Waiting)
             }
             Err(NodeError::Refused { code, detail }) => {
-                let why = Why::new(ParkReason::Refused, &code, detail);
-                Ok(settled(settle(Some(why))?, PublishSent::Refused))
+                let reason = if code == ErrorCode::LayerDiverged.as_str() {
+                    ParkReason::LayerDiverged
+                } else {
+                    ParkReason::Refused
+                };
+                let why = Why::new(reason, &code, detail.clone());
+                let answer = Settled::Refused { code, detail };
+                Ok(settled(
+                    settle(Some(why), Some(answer))?,
+                    PublishSent::Refused,
+                ))
             }
             Err(error) => Err(SendError::Node(error)),
         }

@@ -2,7 +2,7 @@ use std::{io, path::PathBuf};
 
 use javelin_model::{ContentId, LayerId, Position};
 
-use crate::node::Frame;
+use crate::node::{Frame, PublishRequest, Settled};
 
 /// A Layer log's two positions the sender works between.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -41,4 +41,41 @@ pub trait LayerLogs: Send + Sync {
     /// The Layer's save lock file. Queue items are created and removed under it; it is
     /// never held across network I/O.
     fn save_lock(&self, layer: LayerId) -> PathBuf;
+
+    /// The Layer restarted uncleanly while the node was unreachable (vcs.md section 10,
+    /// "Offline-suffix resend"): its local log is the truth, and the next contact with the
+    /// node resends its suffix after the last checkpoint both sides hold, as a rebase, instead
+    /// of a plain upload. Default: never.
+    fn resend_pending(&self, layer: LayerId) -> io::Result<bool> {
+        let _ = layer;
+        Ok(false)
+    }
+
+    /// The node's records after the shared checkpoint that the rebase is about to drop ("Local
+    /// log wins"): never spliced into the Layer, kept as data and reported. Called, and durable,
+    /// before the rebase is sent; called again with the same frames after a kill. Default: kept
+    /// nowhere.
+    fn keep_dropped(&self, layer: LayerId, frames: &[Frame]) -> io::Result<()> {
+        let _ = (layer, frames);
+        Ok(())
+    }
+
+    /// The rebase was applied: the node holds this log through `through`. Lifts the resend
+    /// mark and sets the acknowledged position to exactly that (it may move backward).
+    fn rebased(&self, layer: LayerId, through: Position) -> io::Result<()> {
+        self.record_acknowledged(layer, through)
+    }
+
+    /// The node's answer to a Publish, recorded durably under the Layer's save lock before the
+    /// queue item is removed or parked, so a kill in between is resolved again by action ID and
+    /// recorded again, idempotently. Default: nothing recorded.
+    fn publish_settled(
+        &self,
+        layer: LayerId,
+        request: &PublishRequest,
+        settled: &Settled,
+    ) -> io::Result<()> {
+        let _ = (layer, request, settled);
+        Ok(())
+    }
 }

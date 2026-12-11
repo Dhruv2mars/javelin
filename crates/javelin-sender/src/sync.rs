@@ -281,3 +281,113 @@ pub fn sync_interactive(parts: &Parts, settings: &Settings) -> io::Result<Intera
         }
     }
 }
+
+/// Where a foreground Publish stands when it stops waiting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Foreground {
+    /// The node answered and the answer is recorded: the item left the queue (published) or
+    /// was parked (conflict, refusal). Read the Layer's records for which.
+    Settled,
+    /// Never sent: the node was unreachable, or its log is not there yet (`queued`).
+    Queued,
+    /// Sent and unresolved (`publish_in_flight`): the sender keeps asking by action ID.
+    InFlight,
+}
+
+/// The wait of a foreground Publish (vcs.md section 10, "The OS retry job"): only its own
+/// Layer's log through the request's checkpoint, and its own result, for at most `wait` on
+/// the parts' clock. Offline it returns after one failed try. It sends exactly what the queue
+/// holds for `action` and never another request; an interactive and a queued Publish are
+/// the same request.
+pub fn publish_foreground(
+    parts: &Parts,
+    settings: &Settings,
+    layer: LayerId,
+    action: ActionId,
+    wait: Duration,
+) -> io::Result<Foreground> {
+    let shared = parts.shared(settings);
+    let current = |shared: &Shared| -> io::Result<Option<bool>> {
+        Ok(shared
+            .queue
+            .read_publish(layer)?
+            .filter(|item| {
+                item.request
+                    .request()
+                    .is_ok_and(|request| request.action == action)
+            })
+            .map(|item| item.sent))
+    };
+    let Some(item) = shared.queue.read_publish(layer)? else {
+        return Ok(Foreground::Settled);
+    };
+    let Ok(request) = item.request.request() else {
+        return Ok(Foreground::Settled);
+    };
+    if request.action != action {
+        return Ok(Foreground::Settled);
+    }
+    let mut targets = Targets::default();
+    targets.layers.insert(layer, request.checkpoint);
+    targets.publishes.insert(layer, action);
+    let start = parts.clock.now();
+    let mut attempt = 0;
+    loop {
+        let pass = drain_pass(&shared, parts, Some(&targets))?;
+        let Some(sent) = current(&shared)? else {
+            return Ok(Foreground::Settled);
+        };
+        let waiting = if sent {
+            Foreground::InFlight
+        } else {
+            Foreground::Queued
+        };
+        if pass.offline || parts.clock.now().saturating_sub(start) >= wait {
+            return Ok(waiting);
+        }
+        if pass.progressed {
+            attempt = 0;
+            continue;
+        }
+        attempt += 1;
+        let left = wait.saturating_sub(parts.clock.now().saturating_sub(start));
+        parts
+            .clock
+            .sleep(backoff(attempt, jitter(), settings.max_backoff).min(left));
+    }
+}
+
+/// Unclean-start recovery's step for frozen requests (vcs.md section 10): every queued Publish
+/// already marked sent is resolved by asking the node for its action ID, and replayed
+/// unchanged only if the node never got it; its answer is recorded and its item removed or
+/// parked. Unsent requests are left for the normal drain, logs first. One try per node:
+/// returns how many it settled and how many stay because their node was unreachable.
+pub fn settle_sent_publishes(parts: &Parts, settings: &Settings) -> io::Result<(usize, usize)> {
+    let shared = parts.shared(settings);
+    let (mut settled, mut waiting) = (0, 0);
+    let mut offline = BTreeSet::new();
+    for layer in shared.queue.list()?.publishes {
+        let Some(item) = shared.queue.read_publish(layer)?.filter(|item| item.sent) else {
+            continue;
+        };
+        let Some(route) = parts.nodes.route(layer)? else {
+            waiting += 1;
+            continue;
+        };
+        if offline.contains(&route.repo) {
+            waiting += 1;
+            continue;
+        }
+        match shared.publish(&*route.node, layer, &item, true) {
+            Ok(PublishSent::InFlight | PublishSent::Waiting) => waiting += 1,
+            Ok(_) => settled += 1,
+            Err(SendError::Node(NodeError::Unreachable(_))) => {
+                offline.insert(route.repo);
+                waiting += 1;
+            }
+            Err(SendError::Node(_)) => waiting += 1,
+            Err(SendError::Io(error)) => return Err(error),
+        }
+    }
+    Ok((settled, waiting))
+}

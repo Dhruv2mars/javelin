@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::node::{
     Appended, Batch, BatchResult, Chunk, Frame, FrozenRequest, LayerFrames, LayerOutcome, Node,
-    NodeError, PublishOutcome, PublishRequest, Registered, Tail,
+    NodeError, NodeLog, PublishOutcome, PublishRequest, REBASE_MISMATCH, Registered, Tail,
 };
 
 pub const OPERATION_ID_REUSED: &str = "operation_id_reused";
@@ -76,6 +76,10 @@ pub struct Faults {
     pub hold: Option<Hold>,
     /// Publishes are kept undecided (`InFlight`) while set.
     pub hold_publishes: bool,
+    /// New Publishes are refused with this code (a node-side check the mock doesn't model,
+    /// such as the case-collision check). Other calls go through.
+    #[serde(default)]
+    pub refuse_publishes: Option<String>,
 }
 
 /// One received batch, for checks.
@@ -127,6 +131,23 @@ struct State {
     versions: Vec<VersionRecord>,
     batch_log: Vec<BatchRecord>,
     received_publishes: Vec<Bytes>,
+    /// Content the World already holds (a base's files), which a Publish may name.
+    #[serde(default)]
+    known: BTreeSet<ContentId>,
+    #[serde(default)]
+    rebases: BTreeMap<ActionId, (ContentId, Position)>,
+    #[serde(default)]
+    rebase_log: Vec<RebaseRecord>,
+}
+
+/// One applied rebase, for checks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RebaseRecord {
+    pub layer: LayerId,
+    pub shared: Position,
+    /// Records the node dropped after the shared checkpoint.
+    pub dropped: usize,
+    pub appended: usize,
 }
 
 enum Store {
@@ -240,6 +261,34 @@ impl MockNode {
 
     pub fn versions(&self) -> io::Result<Vec<VersionRecord>> {
         self.read(|state| state.versions.clone())
+    }
+
+    /// Marks content as held by the World (the base's files), so a Publish may name it.
+    pub fn hold_contents(&self, ids: &[ContentId]) -> io::Result<()> {
+        self.state(|state| {
+            state.known.extend(ids.iter().copied());
+            ((), true)
+        })
+    }
+
+    pub fn rebases(&self) -> io::Result<Vec<RebaseRecord>> {
+        self.read(|state| state.rebase_log.clone())
+    }
+
+    /// Appends frames to a Layer's log on the node as if this device had uploaded them, then
+    /// lost them locally (the tail a power cut leaves the node ahead by).
+    pub fn force_frames(
+        &self,
+        device: DeviceId,
+        layer: LayerId,
+        frames: &[Frame],
+    ) -> io::Result<()> {
+        self.state(|state| {
+            let entry = state.layers.entry(layer).or_default();
+            entry.writer.get_or_insert(device);
+            entry.frames.extend_from_slice(frames);
+            ((), true)
+        })
     }
 
     /// The most uploads this process saw in flight for one Layer at once.
@@ -574,6 +623,7 @@ impl State {
             .flat_map(|frame| frame.contents.iter().chain(&frame.chunks))
             .copied()
             .chain(self.chunks.keys().copied())
+            .chain(self.known.iter().copied())
             .collect();
         if let Some(missing) = request
             .changes
@@ -634,6 +684,9 @@ impl State {
             }
             return self.settle(request.action);
         }
+        if let Some(code) = &self.faults.refuse_publishes {
+            return Err(NodeError::refused(code, "mock node: Publish refused"));
+        }
         let outcome = if self.faults.hold_publishes {
             PublishOutcome::InFlight
         } else {
@@ -667,6 +720,105 @@ impl State {
             stored.outcome = outcome.clone();
         }
         Ok(outcome)
+    }
+
+    fn read_log(
+        &self,
+        device: DeviceId,
+        layer: LayerId,
+        after: Position,
+        max_bytes: usize,
+    ) -> Result<NodeLog, NodeError> {
+        let Some(entry) = self.layers.get(&layer) else {
+            return Ok(NodeLog::default());
+        };
+        if entry.writer.is_some_and(|writer| writer != device) {
+            return Err(NodeError::refused(
+                diverged(),
+                "another device writes this Layer",
+            ));
+        }
+        let mut frames = Vec::new();
+        let mut size = 0;
+        for frame in entry.frames.iter().skip(after.get() as usize) {
+            if !frames.is_empty() && size + frame.bytes.len() > max_bytes {
+                break;
+            }
+            size += frame.bytes.len();
+            frames.push(frame.clone());
+        }
+        Ok(NodeLog {
+            frames,
+            tail: tail_of(Some(entry)),
+        })
+    }
+
+    fn rebase(
+        &mut self,
+        call: ActionId,
+        device: DeviceId,
+        layer: LayerId,
+        shared: Tail,
+        frames: &[Frame],
+    ) -> Result<Position, NodeError> {
+        let mut digest = Vec::new();
+        digest.extend_from_slice(device.as_bytes());
+        digest.extend_from_slice(layer.as_bytes());
+        digest.extend_from_slice(&shared.position.get().to_le_bytes());
+        if let Some(hash) = &shared.hash {
+            digest.extend_from_slice(hash.as_bytes());
+        }
+        frames
+            .iter()
+            .for_each(|frame| digest.extend_from_slice(frame.hash.as_bytes()));
+        let digest = ContentId::of(&digest);
+        if let Some((seen, tail)) = self.rebases.get(&call) {
+            return if *seen == digest {
+                Ok(*tail)
+            } else {
+                Err(reused(call))
+            };
+        }
+        let Some(entry) = self.layers.get(&layer) else {
+            return Err(NodeError::refused(
+                ErrorCode::NotFound.as_str(),
+                "unknown Layer",
+            ));
+        };
+        if entry.writer != Some(device) {
+            return Err(NodeError::refused(
+                diverged(),
+                "another device writes this Layer",
+            ));
+        }
+        let at = shared.position.get() as usize;
+        let matches = match at {
+            0 => true,
+            _ => entry
+                .frames
+                .get(at - 1)
+                .is_some_and(|frame| Some(frame.hash) == shared.hash),
+        };
+        if !matches {
+            return Err(NodeError::refused(
+                REBASE_MISMATCH,
+                format!("the node holds another record at {}", shared.position),
+            ));
+        }
+        check_frames(self, shared.position, frames)?;
+        let entry = self.layers.get_mut(&layer).expect("checked above");
+        let dropped = entry.frames.len() - at;
+        entry.frames.truncate(at);
+        entry.frames.extend_from_slice(frames);
+        let tail = Position(entry.frames.len() as u64);
+        self.rebases.insert(call, (digest, tail));
+        self.rebase_log.push(RebaseRecord {
+            layer,
+            shared: shared.position,
+            dropped,
+            appended: frames.len(),
+        });
+        Ok(tail)
     }
 
     fn resolve(&mut self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
@@ -734,5 +886,30 @@ impl Node for MockNode {
 
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
         self.call(None, &[], None, |state| state.resolve(action))
+    }
+
+    fn read_log(
+        &self,
+        device: DeviceId,
+        layer: LayerId,
+        after: Position,
+        max_bytes: usize,
+    ) -> Result<NodeLog, NodeError> {
+        self.call(None, &[], None, |state| {
+            state.read_log(device, layer, after, max_bytes)
+        })
+    }
+
+    fn rebase(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        layer: LayerId,
+        shared: Tail,
+        frames: &[Frame],
+    ) -> Result<Position, NodeError> {
+        self.call(None, &[layer], None, |state| {
+            state.rebase(call, device, layer, shared, frames)
+        })
     }
 }
