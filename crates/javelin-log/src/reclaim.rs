@@ -15,7 +15,6 @@ use crate::{
     format::{
         self, Body, BodyRef, Kind, Record,
         segment::{self, Footer},
-        sidecar,
     },
     log::{INTENT_NAME, NEW_SUFFIX},
     store::{self, Cursor, HEADER, SegState, Step},
@@ -193,19 +192,11 @@ impl Log {
             self.flush_tail()?;
         }
 
+        // Recovery needs nothing from this marker: every rewrite is whole before its rename,
+        // and an open removes leftover copies whatever it finds. The empty marker only lets
+        // the next open report the interruption, so it is never flushed.
         let intent = dir.join(INTENT_NAME);
-        match disk.remove(&intent) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        let firsts: Vec<Position> = targets
-            .iter()
-            .map(|&i| self.store().segs[i].first)
-            .collect();
-        let file = disk.create_new(&intent)?;
-        file.write_all_at(&sidecar::encode_intent(&firsts), 0)?;
-        file.full_flush()?;
-        disk.flush_dir(&dir)?;
+        disk.open_or_create(&intent)?;
 
         // Newest first: a chunk frame always comes before every save that names it, so each
         // save is marked reclaimed before its chunks can go, and a kill between two rewrites

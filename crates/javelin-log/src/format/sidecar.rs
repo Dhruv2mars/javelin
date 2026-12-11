@@ -1,5 +1,5 @@
-//! The small files beside the segments: the tail hint, the uploaded position and the reclaim
-//! intent.
+//! The small files beside the segments: the tail hint and the uploaded position. (The reclaim
+//! intent is an empty marker.)
 
 use javelin_model::Position;
 
@@ -9,7 +9,6 @@ const HINT_MAGIC: [u8; 8] = *b"JVLHINT1";
 pub(crate) const HINT_LEN: usize = 52;
 const UPLOADED_MAGIC: [u8; 8] = *b"JVLUPLD1";
 pub(crate) const UPLOADED_LEN: usize = 28;
-const INTENT_MAGIC: [u8; 8] = *b"JVLRCLM1";
 
 /// Where the writer last checkpointed, so an open scans only what came after.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,17 +97,6 @@ pub(crate) fn decode_uploaded(bytes: &[u8]) -> Option<Uploaded> {
         acked: Position(u64::from_le_bytes(bytes[8..16].try_into().ok()?)),
         trusted_through: (through != u64::MAX).then_some(Position(through)),
     })
-}
-
-pub(crate) fn encode_intent(segments: &[Position]) -> Vec<u8> {
-    let mut bytes = INTENT_MAGIC.to_vec();
-    bytes.extend_from_slice(&(segments.len() as u32).to_le_bytes());
-    for first in segments {
-        bytes.extend_from_slice(&first.get().to_le_bytes());
-    }
-    let sum = crc(&bytes);
-    bytes.extend_from_slice(&sum.to_le_bytes());
-    bytes
 }
 
 #[cfg(test)]
