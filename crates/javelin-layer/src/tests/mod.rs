@@ -5,6 +5,7 @@ mod hibernation;
 mod kills;
 mod many;
 mod publish;
+mod publish_kills;
 mod rebuild;
 mod recovery;
 mod support;
