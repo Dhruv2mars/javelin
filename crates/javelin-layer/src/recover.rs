@@ -939,8 +939,8 @@ impl Runtime {
     }
 }
 
-/// Test hooks: what a restart leaves behind, without restarting.
-#[cfg(test)]
+/// Test hooks: what a restart leaves behind, without restarting. The tests run on Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod restart {
     use super::*;
 
