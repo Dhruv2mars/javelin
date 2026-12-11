@@ -85,7 +85,7 @@ mod sys;
 pub mod trash;
 mod volume;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod testkit;
 #[cfg(test)]
 mod tests;

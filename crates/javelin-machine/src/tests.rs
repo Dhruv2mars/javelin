@@ -811,6 +811,23 @@ fn trash_held_entries_are_waited_for_before_hibernating() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_built_base_is_in_place_with_a_read_only_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let bases = f.machine.layout().repo(&RepoName::parse("app").unwrap());
+    let copy = bases.base_copy(1);
+    assert!(!bases.base_building(1).exists());
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert!(fs::write(copy.join("stray"), b"x").is_err());
+}
+
+// The recount is keyed by the boot ID, which is read on macOS and Linux only.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn after_a_restart_layer_and_spare_charges_are_recounted_from_records_and_folders() {
     let f = fixture();

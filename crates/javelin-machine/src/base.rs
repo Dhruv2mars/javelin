@@ -223,7 +223,6 @@ impl<'a> Bases<'a> {
         write_index(&self.repo.base_index(version), version, entries)?;
         let index = self.index(version)?;
         index.verify()?;
-        set_root_mode(&building, READ_ONLY_ROOT)?;
         durable_tree(&building, &written)?;
         self.write_intent(&SwapIntent {
             version,
@@ -245,6 +244,9 @@ impl<'a> Bases<'a> {
         let building = self.repo.base_building(version);
         let copy = self.repo.base_copy(version);
         if building.exists() {
+            // Renamed while its root is writable: macOS 15 refuses to rename a folder its
+            // owner cannot write, even inside one parent.
+            set_root_mode(&building, WRITABLE_ROOT)?;
             fs::rename(&building, &copy)?;
             javelin_os::flush_dir(&self.repo.bases_dir())?;
         }
@@ -253,6 +255,10 @@ impl<'a> Bases<'a> {
                 "base {version} was recorded as built but its folder is gone"
             )));
         }
+        // Read-only from here on, also after a kill between the rename and this line: the
+        // intent is still there, so recovery comes back through here.
+        set_root_mode(&copy, READ_ONLY_ROOT)?;
+        javelin_os::flush_dir(&copy)?;
         javelin_os::write_atomic(
             &self.repo.base_current(),
             version.to_string().as_bytes(),

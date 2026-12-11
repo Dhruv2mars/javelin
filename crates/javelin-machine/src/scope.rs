@@ -710,5 +710,6 @@ pub fn recover_held(
     Ok(true)
 }
 
-#[cfg(test)]
+// The scenarios need the anchored operations; [`crate::at`] tests the refusal elsewhere.
+#[cfg(all(test, unix))]
 mod tests;
