@@ -114,6 +114,10 @@ pub struct Why {
     pub conflicts: Vec<RepoPath>,
     #[serde(default)]
     pub tail: Option<Tail>,
+    /// A Publish parked because its Layer's log is parked: it carries the log's reason and
+    /// goes back to the queue folder when the log does.
+    #[serde(default)]
+    pub waits_on_log: bool,
 }
 
 impl Why {
@@ -124,7 +128,16 @@ impl Why {
             detail: detail.into(),
             conflicts: Vec::new(),
             tail: None,
+            waits_on_log: false,
         }
+    }
+
+    /// The reason for a Publish whose Layer's log is parked for `log`.
+    pub fn behind_parked_log(log: &Why) -> Self {
+        let mut why = log.clone();
+        why.detail = format!("waits on its Layer's log, which is parked: {}", log.detail);
+        why.waits_on_log = true;
+        why
     }
 }
 
@@ -463,8 +476,23 @@ impl QueueFolder {
     }
 
     /// Moves one parked item back to the queue folder (after the agent or recovery settled
-    /// what parked it). Under the Layer's save lock.
+    /// what parked it). Under the Layer's save lock. A Layer's log brings back the Publish
+    /// that was parked waiting on it.
     pub fn unpark(&self, _save_lock: &FileLock, name: ItemName) -> io::Result<()> {
+        self.move_back(name)?;
+        if let ItemName::Layer(layer) = name {
+            let publish = ItemName::Publish(layer);
+            if self
+                .parked_why(publish)?
+                .is_some_and(|why| why.waits_on_log)
+            {
+                self.move_back(publish)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_back(&self, name: ItemName) -> io::Result<()> {
         self.create_queue_dir()?;
         match fs::rename(self.parked_path(name), self.item(name)) {
             Ok(()) => {}

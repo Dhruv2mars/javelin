@@ -52,6 +52,8 @@ pub(crate) enum PublishSent {
     InFlight,
     /// The node holds less of the log than the request names: not yet, never a refusal.
     Waiting,
+    /// Parked behind its Layer's parked log.
+    Parked,
     Refused,
     /// The queue no longer holds the request that was sent.
     Gone,
@@ -396,12 +398,8 @@ impl Shared {
                     if item.sent {
                         return self.freeze(&lock, layer, item);
                     }
-                    let mut why = parked.clone();
-                    why.detail = format!(
-                        "waits on its Layer's log, which is parked: {}",
-                        parked.detail
-                    );
-                    self.queue.park(&lock, name, &why)?;
+                    self.queue
+                        .park(&lock, name, &Why::behind_parked_log(&parked))?;
                     return Ok(Prepared::Parked);
                 }
                 // The log must go first; its item may have been lost in a crash.
@@ -473,8 +471,14 @@ impl Shared {
                         .positions(layer)?
                         .is_some_and(|p| p.acknowledged < request.checkpoint) =>
             {
-                // The log simply hasn't arrived: send it, then this request again.
                 let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+                // A log that can't advance parks the Publish with it; it comes back with it.
+                if let Some(log) = self.queue.parked_why(ItemName::Layer(layer))? {
+                    let why = Why::behind_parked_log(&log);
+                    let parked = self.queue.park_publish_if(&lock, layer, frozen, &why)?;
+                    return Ok(settled(parked, PublishSent::Parked));
+                }
+                // The log simply hasn't arrived: send it, then this request again.
                 self.queue.ensure_layer_item(&lock, layer)?;
                 Ok(PublishSent::Waiting)
             }
@@ -537,6 +541,32 @@ mod tests {
             Prepared::Waiting
         ));
         assert!(shared.queue.contains(ItemName::Layer(layer)));
+        assert!(shared.queue.parked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_publish_whose_log_is_parked_is_parked_with_it_and_comes_back_with_it() {
+        let (_dir, shared, node, layer) = frozen_ahead_of_its_log();
+        let diverged = Why::new(ParkReason::LayerDiverged, "layer_diverged", "other records");
+        shared.park(ItemName::Layer(layer), &diverged).unwrap();
+        let Prepared::Send { item, was_sent } = shared.prepare_publish(layer, None).unwrap() else {
+            panic!("a sent request is resolved, not held back")
+        };
+        // The node answers log_behind and the log can't advance: the Publish leaves the
+        // sendable queue with its prerequisite's reason, so the OS job can exit.
+        shared.publish(&node, layer, &item, was_sent).unwrap();
+        assert!(shared.queue.is_empty().unwrap());
+        let parked = shared
+            .queue
+            .parked_why(ItemName::Publish(layer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parked.reason, ParkReason::LayerDiverged);
+        // The log unparked (its refusal settled) brings the Publish back with it.
+        let lock = FileLock::acquire(&shared.logs.save_lock(layer)).unwrap();
+        shared.queue.unpark(&lock, ItemName::Layer(layer)).unwrap();
+        assert!(shared.queue.contains(ItemName::Publish(layer)));
+        assert_eq!(shared.queue.read_publish(layer).unwrap(), Some(item));
         assert!(shared.queue.parked().unwrap().is_empty());
     }
 
