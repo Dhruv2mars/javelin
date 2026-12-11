@@ -61,22 +61,30 @@
 //! - [`Repo::create`], [`Repo::materialize`], [`Repo::recover`]: Layers, local first.
 //! - [`Budget`]: materialized entries per machine, reservations, the pressure order.
 //! - [`Controller`], [`Slots`], [`LimitsFile`]: adaptive limits.
+//! - [`trash`]: the trash queue with the byte check; [`hibernate`]: hibernation and reopen;
+//!   [`scope`]: sparse scope; [`procs`]: who is using a folder or a file.
 
 mod base;
 mod budget;
 mod clone;
 mod create;
 mod error;
+pub mod hibernate;
 mod hooks;
 mod index;
 mod layout;
 mod limits;
 mod machine;
+pub mod procs;
 mod record;
+pub mod scope;
 mod spare;
 mod sys;
+pub mod trash;
 mod volume;
 
+#[cfg(test)]
+mod testkit;
 #[cfg(test)]
 mod tests;
 

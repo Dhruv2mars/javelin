@@ -10,6 +10,9 @@ javelin-model = { path = "../javelin-model" }
 javelin-os = { path = "../javelin-os" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# Streaming SHA-256 for files too large to hold in memory, and record checksums. Already in
+# the lockfile through javelin-model.
+sha2 = "0.11.1"
 thiserror = "2.0.21"
 
 [target.'cfg(unix)'.dependencies]
@@ -17,3 +20,8 @@ libc = "0.2.190"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# The fanotify tests that need root build only with RUSTFLAGS="--cfg javelin_root_tests"
+# (tests/fanotify_root.rs says how to run them on the Linux VM).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(javelin_root_tests)'] }

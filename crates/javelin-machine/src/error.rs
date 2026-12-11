@@ -62,6 +62,9 @@ impl From<javelin_model::Error> for Error {
             mismatch @ javelin_model::Error::HashMismatch { .. } => {
                 Self::Corrupt(mismatch.to_string())
             }
+            javelin_model::Error::NotFound(message) => Self::NotFound(message),
+            javelin_model::Error::Corrupt(message) => Self::Corrupt(message),
+            javelin_model::Error::Store(message) => Self::Io(io::Error::other(message)),
         }
     }
 }

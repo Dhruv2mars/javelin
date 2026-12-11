@@ -189,7 +189,7 @@ fn shell_quote(word: &str) -> String {
 }
 
 /// The files that define a build: `Cargo.toml`, `Cargo.lock`, `LICENSE`, any
-/// `.cargo/config*`, root `src/**`, CLI/merge/Stack manifests and sources, and
+/// `.cargo/config*`, root `src/**`, every workspace crate's manifest and sources, and
 /// adapter licenses, as `/`-joined relative paths.
 pub fn source_files(source: &Path) -> Result<Vec<String>> {
     let mut files = vec![
@@ -208,15 +208,21 @@ pub fn source_files(source: &Path) -> Result<Vec<String>> {
             .map(|f| format!("src/{f}")),
     );
     for package in [
+        "javelin-capture",
         "javelin-cli",
         "javelin-collaboration",
         "javelin-control",
         "javelin-identity",
+        "javelin-log",
+        "javelin-machine",
         "javelin-merge",
+        "javelin-model",
         "javelin-node",
         "javelin-node-cloudflare",
         "javelin-node-worker",
+        "javelin-os",
         "javelin-protocol",
+        "javelin-sender",
         "javelin-stack",
     ] {
         files.push(format!("crates/{package}/Cargo.toml"));
