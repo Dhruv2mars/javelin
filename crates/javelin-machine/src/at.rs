@@ -726,3 +726,30 @@ impl Dir {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+/// Where the anchored operations are missing (Windows, until its tier is built), the trash,
+/// hibernation and scope changes refuse before they touch anything. Their own scenario tests
+/// run only where the operations exist.
+#[cfg(all(test, not(unix)))]
+mod refusal {
+    use std::io::ErrorKind;
+
+    use crate::{
+        procs::Uninspectable,
+        trash::{DrainOptions, NoLoad, Trash},
+    };
+
+    #[test]
+    fn the_trash_refuses_where_anchored_moves_are_missing() {
+        assert!(!super::supported());
+        assert_eq!(
+            super::require("a test").unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let trash = Trash::open(&dir.path().join("trash"), &dir.path().join("records")).unwrap();
+        let options = DrainOptions::new(Uninspectable::OtherUsersIgnored);
+        let refused = trash.drain(&options, &NoLoad, &mut |_| {}).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::Unsupported);
+    }
+}
