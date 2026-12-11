@@ -1298,6 +1298,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-layer"
+version = "0.1.0"
+dependencies = [
+ "javelin-capture",
+ "javelin-log",
+ "javelin-machine",
+ "javelin-model",
+ "javelin-os",
+ "javelin-sender",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "javelin-log"
 version = "0.1.0"
 dependencies = [
