@@ -34,9 +34,9 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::Error;
 pub use logs::{LayerLogs, LogPositions};
 pub use node::{
-    Appended, Batch, BatchResult, Change, Chunk, Entry, Frame, FrozenRequest, LayerFrames,
-    LayerOutcome, Node, NodeError, Nodes, OneNode, PublishOutcome, PublishRequest, Registered,
-    Route, Tail,
+    Appended, Batch, BatchResult, Change, Chunk, Entry, Frame, FrozenRequest, LOG_BEHIND,
+    LayerFrames, LayerOutcome, Node, NodeError, Nodes, OneNode, PublishOutcome, PublishRequest,
+    Registered, Route, Tail,
 };
 pub use queue::{
     ItemName, Items, LayerItem, ParkReason, PublishItem, QueueFolder, QueuedPublish, Why,

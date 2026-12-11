@@ -215,6 +215,10 @@ pub enum PublishOutcome {
     InFlight,
 }
 
+/// A Publish refusal meaning the node holds the Layer's log through less than the request's
+/// checkpoint: "not yet", once the log is sent.
+pub const LOG_BEHIND: &str = "log_behind";
+
 /// Why a node call didn't produce an answer. Unreachable means `offline`, and is never a
 /// refusal: the same request is retried later.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

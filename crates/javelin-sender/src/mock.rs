@@ -31,7 +31,7 @@ pub const FRAME_CHECKSUM_MISMATCH: &str = "frame_checksum_mismatch";
 pub const CONTENT_HASH_MISMATCH: &str = "content_hash_mismatch";
 pub const CONTENT_MISSING: &str = "content_missing";
 pub const MALFORMED_BATCH: &str = "malformed_batch";
-pub const LOG_BEHIND: &str = "log_behind";
+pub const LOG_BEHIND: &str = crate::node::LOG_BEHIND;
 
 /// Which calls a hold or a lost acknowledgement applies to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
