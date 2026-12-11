@@ -441,12 +441,20 @@ impl QueueFolder {
 
     /// Signing in again: items parked for an expired sign-in or a missing route go back to
     /// the queue folder. Conflicts, refusals and diverged Layers stay. Returns the count.
-    /// Each under its Layer's save lock.
+    /// Each under its Layer's save lock, with its reason read again under that lock: the
+    /// listing is only a candidate list, since another sign-in or a drainer may have moved or
+    /// re-parked the item before the lock was taken.
     pub fn restore_unsendable(&self, logs: &dyn LayerLogs) -> io::Result<usize> {
+        let restorable =
+            |why: &Why| matches!(why.reason, ParkReason::Unauthorized | ParkReason::NoRoute);
         let mut restored = 0;
         for (name, why) in self.parked()? {
-            if matches!(why.reason, ParkReason::Unauthorized | ParkReason::NoRoute) {
-                let lock = FileLock::acquire(&logs.save_lock(name.layer()))?;
+            if !restorable(&why) {
+                continue;
+            }
+            let lock = FileLock::acquire(&logs.save_lock(name.layer()))?;
+            hook("restoring", &lock);
+            if self.parked_why(name)?.is_some_and(|why| restorable(&why)) {
                 self.unpark(&lock, name)?;
                 restored += 1;
             }
@@ -811,6 +819,35 @@ mod tests {
         queue.ensure_layer_item(&lock, layer).unwrap();
         probe::set_hook(|_, _| {});
         assert!(queue.contains(ItemName::Layer(layer)));
+    }
+
+    #[test]
+    fn a_sign_in_never_unparks_what_was_parked_again_for_another_reason() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let name = ItemName::Publish(layer);
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        queue.queue_publish(&lock, &request(layer, 1)).unwrap();
+        let expired = Why::new(ParkReason::Unauthorized, "unauthorized", "sign in");
+        queue.park(&lock, name, &expired).unwrap();
+        drop(lock);
+        // Before this sign-in gets the lock, another sign-in restored the Publish and a
+        // drainer parked it as conflicted.
+        let other = queue.clone();
+        probe::set_hook(move |_, held| {
+            other.unpark(held, name).unwrap();
+            let conflict = Why::new(ParkReason::Conflict, "conflict", "src/a.rs");
+            other.park(held, name, &conflict).unwrap();
+        });
+        let restored = queue.restore_unsendable(&logs).unwrap();
+        probe::set_hook(|_, _| {});
+        assert_eq!(restored, 0);
+        assert_eq!(
+            queue.parked_why(name).unwrap().unwrap().reason,
+            ParkReason::Conflict
+        );
+        assert!(!queue.contains(name));
     }
 
     #[test]
