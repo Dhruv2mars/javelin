@@ -1027,11 +1027,7 @@ fn assert_whole(f: &Fixture, scope: &Scope, step: &str) -> usize {
         );
         let paths = f.repo.layout().layer(&record.id);
         assert!(!paths.work_partial().exists(), "{step}");
-        assert_eq!(
-            tree_of(&paths.folder),
-            expected(&f.files, scope),
-            "{step}"
-        );
+        assert_eq!(tree_of(&paths.folder), expected(&f.files, scope), "{step}");
     }
     layers.len()
 }

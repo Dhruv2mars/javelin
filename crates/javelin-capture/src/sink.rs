@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, io};
 
 use javelin_model::{ContentId, Mode, Position, RepoPath};
 
+use crate::lock::SaveLock;
+
 /// One change to one path.
 #[derive(Clone, Copy, Debug)]
 pub enum Change<'a> {
@@ -24,19 +26,25 @@ pub enum Change<'a> {
     Delete,
 }
 
-/// A Layer's save log, as capture uses it.
+/// A Layer's save log, as capture uses it. Every call is made holding the Layer's save lock,
+/// which each takes as proof (and as the place a log writer may live while it is held).
 pub trait SaveSink {
     /// Appends one save and returns its position. Survives a process crash once this returns;
     /// survives power loss only after the next [`SaveSink::checkpoint`].
-    fn append(&mut self, path: &RepoPath, change: Change<'_>) -> io::Result<Position>;
+    fn append(
+        &mut self,
+        lock: &SaveLock,
+        path: &RepoPath,
+        change: Change<'_>,
+    ) -> io::Result<Position>;
 
     /// Makes a checkpoint at the current tail and fully flushes the log, so everything up to
     /// it survives power loss. Returns the checkpoint's position.
-    fn checkpoint(&mut self) -> io::Result<Position>;
+    fn checkpoint(&mut self, lock: &SaveLock) -> io::Result<Position>;
 
     /// The last position in the log as it stands (after any torn tail was cut on open).
     /// Index entries that point past it describe saves that didn't survive, and are dropped.
-    fn tail(&self) -> Position;
+    fn tail(&self, lock: &SaveLock) -> Position;
 }
 
 /// What a [`MemorySink`] recorded for one path.
@@ -88,6 +96,13 @@ impl MemorySink {
         }
     }
 
+    /// The last recorded position.
+    pub fn tail(&self) -> Position {
+        self.records
+            .last()
+            .map_or(Position::ZERO, |(position, _, _)| *position)
+    }
+
     /// Drops every record after the last checkpoint, as a power loss would.
     pub fn lose_unflushed(&mut self) {
         let keep = self.checkpoints.last().copied().unwrap_or_default();
@@ -96,11 +111,16 @@ impl MemorySink {
 }
 
 impl SaveSink for MemorySink {
-    fn append(&mut self, path: &RepoPath, change: Change<'_>) -> io::Result<Position> {
+    fn append(
+        &mut self,
+        _lock: &SaveLock,
+        path: &RepoPath,
+        change: Change<'_>,
+    ) -> io::Result<Position> {
         if let Some(message) = self.fail_next.take() {
             return Err(io::Error::other(message));
         }
-        let position = self.tail().next();
+        let position = MemorySink::tail(self).next();
         let recorded = match change {
             Change::Write {
                 content,
@@ -120,15 +140,13 @@ impl SaveSink for MemorySink {
         Ok(position)
     }
 
-    fn checkpoint(&mut self) -> io::Result<Position> {
-        let position = self.tail();
+    fn checkpoint(&mut self, _lock: &SaveLock) -> io::Result<Position> {
+        let position = MemorySink::tail(self);
         self.checkpoints.push(position);
         Ok(position)
     }
 
-    fn tail(&self) -> Position {
-        self.records
-            .last()
-            .map_or(Position::ZERO, |(position, _, _)| *position)
+    fn tail(&self, _lock: &SaveLock) -> Position {
+        MemorySink::tail(self)
     }
 }

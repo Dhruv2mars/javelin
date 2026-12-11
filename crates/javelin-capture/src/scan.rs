@@ -25,7 +25,7 @@ use crate::{
     hold::{Hold, Holds},
     ignore::{FolderProbe, IgnoreRules, Origin, State},
     index::{IndexEntry, Known, LayerIndex},
-    lock::SaveLock,
+    lock::{LockRef, SaveLock, mark_dirty},
     on_disk,
     secret::{self, Allowlist, Finding},
     sink::{Change, SaveSink},
@@ -577,7 +577,7 @@ impl Ctx<'_> {
 /// An open capture session: the save lock, the index, the holds and the rules, loaded once.
 pub(crate) struct Session<'a> {
     layer: Layer<'a>,
-    pub(crate) lock: SaveLock,
+    pub(crate) lock: LockRef<'a>,
     pub(crate) index: LayerIndex,
     pub(crate) holds: Holds,
     rules: IgnoreRules,
@@ -586,11 +586,16 @@ pub(crate) struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub(crate) fn open(layer: Layer<'a>, lock: SaveLock, sink: &dyn SaveSink) -> Result<Self> {
+    pub(crate) fn open(
+        layer: Layer<'a>,
+        lock: impl Into<LockRef<'a>>,
+        sink: &dyn SaveSink,
+    ) -> Result<Self> {
+        let lock = lock.into();
         let dirs = layer.dirs;
         fs::create_dir_all(&dirs.stash)?;
         Ok(Self {
-            index: LayerIndex::open(&dirs.control, sink.tail())?,
+            index: LayerIndex::open(&dirs.control, sink.tail(&lock))?,
             holds: Holds::load(&dirs.stash)?,
             rules: IgnoreRules::load(&dirs.folder, &layer.settings.warm)?,
             allow: Allowlist::load(&dirs.folder)?,
@@ -603,9 +608,15 @@ impl<'a> Session<'a> {
     /// Saves whatever the pending file queued. Hooks pass `walk: false` and leave folders to
     /// the next checkpoint.
     pub(crate) fn drain(&mut self, sink: &mut dyn SaveSink, walk: bool) -> Result<()> {
-        let drained = self.lock.take_pending()?;
-        if !drained.paths.is_empty() {
-            self.reconcile(sink, Target::Paths(&drained.paths), walk)?;
+        let drained = self.lock.take_pending(self.layer.dirs)?;
+        if drained.unbounded.is_some() {
+            // Coverage was lost somewhere unknown: only a full scan settles it.
+            mark_dirty(&self.layer.dirs.control)?;
+        }
+        let mut paths = drained.paths.clone();
+        paths.extend(drained.rescan.iter().cloned());
+        if !paths.is_empty() {
+            self.reconcile(sink, Target::Paths(&paths), walk)?;
         }
         drained.done()?;
         Ok(())
@@ -767,7 +778,7 @@ impl<'a> Session<'a> {
             .collect();
 
         for path in absent {
-            let position = sink.append(&path, Change::Delete)?;
+            let position = sink.append(&self.lock, &path, Change::Delete)?;
             self.index.record(
                 path.clone(),
                 IndexEntry {
@@ -854,7 +865,7 @@ impl<'a> Session<'a> {
                 Change::Mode { .. } => SavedChange::Mode,
                 _ => SavedChange::Write,
             };
-            let position = sink.append(path, change)?;
+            let position = sink.append(&self.lock, path, change)?;
             self.index.record(
                 path.clone(),
                 IndexEntry {
@@ -1030,6 +1041,7 @@ pub fn release(layer: Layer<'_>, sink: &mut dyn SaveSink, target: &RepoPath) -> 
     for hold in holds {
         let bytes = session.holds.read_bytes(&hold.content)?;
         let position = sink.append(
+            &session.lock,
             &hold.path,
             Change::Write {
                 content: hold.content,

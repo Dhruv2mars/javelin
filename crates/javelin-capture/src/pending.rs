@@ -1,11 +1,19 @@
 //! A Layer's pending file: paths that something durably marked dirty for the Layer's next
 //! save-lock taker (vcs.md section 7). Three writers append to it: a hook that can't get the
 //! save lock in 5 ms, a journal read that routes another Layer's changes (the FSEvents reader,
-//! the Linux watcher), and the mapped-write pass. Whoever holds the save lock drains it.
+//! the Linux watcher), and the mapped-write pass. Whoever holds the save lock drains it. This
+//! is the Layer's one pending file and its one format.
 //!
 //! The format is one record per line, so concurrent appenders never interleave: each batch
 //! goes out in one `O_APPEND` write. A line is a one-letter tag, a space and an escaped
 //! payload (`\\` and newline escaped), so any path, including one with a newline, round-trips.
+//!
+//! The drain protocol: many appenders, one drainer (the save-lock holder). Appenders hold a
+//! shared lock on the sibling `<name>.lock` for the length of one write; the drainer takes it
+//! exclusively only to rename the file aside (`<name>.drain.<pid>.<n>`), so no append is lost
+//! in a rename, and a journal reader appending during a drain lands in the fresh file. The
+//! renamed file is deleted only after its records were saved ([`Drained::done`]), so a killed
+//! drainer leaves it for the next one, who sweeps every leftover first.
 //!
 //! - `p <path>`: the path changed (created, written, renamed, removed, metadata).
 //! - `r <folder>`: reconcile this folder's whole subtree (it was moved, deleted, or flagged
@@ -19,10 +27,16 @@
 //! appender ends it first, so a torn record never swallows the one after it.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    ffi::OsString,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
+
+/// The pending file's name in a Layer's control folder.
+pub const PENDING: &str = "pending";
 
 /// What a sentinel stands for in the Linux watcher's coverage protocol (vcs.md section 7,
 /// "Coverage" and "Routing").
@@ -206,13 +220,76 @@ pub fn decode(line: &[u8]) -> Option<Record> {
     }
 }
 
-/// Appends records to a pending file in one write, creating the file if needed. Not flushed:
-/// a record must survive a kill, which the page cache gives, and power loss is caught
-/// separately (a cursor or generation from an earlier boot is never trusted).
+fn name_of(path: &Path) -> io::Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a pending file name", path.display()),
+            )
+        })
+}
+
+/// The lock appenders share and a drainer takes alone, beside the pending file.
+fn open_lock(path: &Path) -> io::Result<File> {
+    let lock = path.with_file_name(format!("{}.lock", name_of(path)?));
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+}
+
+/// Appends records to a pending file in one write, creating the file if needed. Waits for a
+/// drainer's rename, which is only ever a rename. Not flushed: a record must survive a kill,
+/// which the page cache gives, and power loss is caught separately (a cursor or generation
+/// from an earlier boot is never trusted).
 pub fn append(path: &Path, records: &[Record]) -> io::Result<()> {
     if records.is_empty() {
         return Ok(());
     }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = open_lock(path)?;
+    lock.lock_shared()?;
+    write_records(path, records)?;
+    lock.unlock()
+}
+
+/// [`append`] that waits at most `wait` for the shared lock (a hook's budget). `false` when a
+/// drainer held it all that time: the caller marks the Layer dirty instead.
+pub fn append_within(path: &Path, records: &[Record], wait: Duration) -> io::Result<bool> {
+    if records.is_empty() {
+        return Ok(true);
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let lock = open_lock(path)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_micros(200)));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    write_records(path, records)?;
+    lock.unlock()?;
+    Ok(true)
+}
+
+fn write_records(path: &Path, records: &[Record]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .append(true)
         .create(true)
@@ -281,6 +358,70 @@ pub fn read_from_with_ends(path: &Path, offset: u64) -> io::Result<(Vec<(Record,
 /// Every complete record in a pending file.
 pub fn read(path: &Path) -> io::Result<Vec<Record>> {
     read_from(path, 0).map(|(records, _)| records)
+}
+
+/// Records taken from a pending file by [`drain`].
+#[derive(Debug)]
+pub struct Drained {
+    pub records: Vec<Record>,
+    files: Vec<PathBuf>,
+}
+
+impl Drained {
+    /// The records are saved: forget them.
+    pub fn done(self) -> io::Result<()> {
+        for file in self.files {
+            match fs::remove_file(&file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Takes every record in the pending file at `path`: renames it aside under the exclusive
+/// lock, so appenders carry on into a fresh file. With `sweep`, files a killed drainer left
+/// aside are taken too. Only the save-lock holder drains, so no other drainer's files are
+/// swept. Call [`Drained::done`] once the records are saved.
+pub fn drain(path: &Path, sweep: bool) -> io::Result<Drained> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = name_of(path)?;
+    let prefix = format!("{name}.drain.");
+    let aside = path.with_file_name(format!(
+        "{prefix}{}.{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let lock = open_lock(path)?;
+    lock.lock()?;
+    let renamed = match fs::rename(path, &aside) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    lock.unlock()?;
+    let mut files = Vec::new();
+    if sweep {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+        for entry in fs::read_dir(dir.unwrap_or(Path::new(".")))? {
+            let entry = entry?;
+            let leftover: OsString = entry.file_name();
+            if leftover.to_str().is_some_and(|n| n.starts_with(&prefix)) && entry.path() != aside {
+                files.push(entry.path());
+            }
+        }
+        files.sort();
+    }
+    if renamed {
+        files.push(aside);
+    }
+    let mut records = Vec::new();
+    for file in &files {
+        records.extend(read(file)?);
+    }
+    Ok(Drained { records, files })
 }
 
 #[cfg(test)]
@@ -380,6 +521,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_drain_takes_everything_once_and_a_killed_drainer_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PENDING);
+        append(&path, &[Record::Path("/l/a".into())]).unwrap();
+        let first = drain(&path, true).unwrap();
+        assert_eq!(first.records, [Record::Path("/l/a".into())]);
+        // No done(): the drainer died before saving. An append lands in a fresh file.
+        drop(first);
+        assert!(append_within(&path, &[Record::Hash("/l/b".into())], Duration::ZERO).unwrap());
+        let second = drain(&path, true).unwrap();
+        assert_eq!(
+            second.records,
+            [Record::Path("/l/a".into()), Record::Hash("/l/b".into())]
+        );
+        second.done().unwrap();
+        assert!(drain(&path, true).unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn an_appender_during_a_drain_loses_no_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PENDING);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !stop.load(Ordering::Relaxed) || n < 500 {
+                    append(&path, &[Record::Path(format!("/l/{n}").into())]).unwrap();
+                    n += 1;
+                }
+                n
+            })
+        };
+        let mut got = std::collections::HashSet::new();
+        for _ in 0..50 {
+            let drained = drain(&path, true).unwrap();
+            got.extend(drained.records.clone());
+            drained.done().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let written = writer.join().unwrap();
+        got.extend(drain(&path, true).unwrap().records);
+        assert_eq!(got.len(), written);
     }
 
     #[test]

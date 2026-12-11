@@ -19,6 +19,7 @@ use crate::{
     checkpoint::needs_finisher,
     journal::{ChangeSource, Coverage},
     lock::{HOOK_LOCK_WAIT, SaveLock, append_pending, mark_dirty},
+    scan::LayerDirs,
     scan::{Layer, Report, Session, Target, repo_paths},
     sink::SaveSink,
 };
@@ -102,19 +103,25 @@ fn save_or_queue(
     if paths.is_empty() {
         return Ok(());
     }
-    let control = &layer.dirs.control;
+    let dirs = layer.dirs;
+    let control = &dirs.control;
     match SaveLock::acquire_within(control, HOOK_LOCK_WAIT)? {
         Some(lock) => {
             let started = Instant::now();
             let mut session = Session::open(layer, lock, sink)?;
             // The hook's own paths first, then what earlier hooks queued, all within the budget.
-            let drained = session.lock.take_pending()?;
+            let drained = session.lock.take_pending(dirs)?;
+            if drained.unbounded.is_some() {
+                hook.dirty_since = Some(mark_dirty(control)?);
+            }
             let mine: BTreeSet<&RepoPath> = paths.iter().collect();
             let mut todo = paths.to_vec();
+            // A folder to rescan is reconciled as a path: without a walk it marks folders left.
             todo.extend(
                 drained
                     .paths
                     .iter()
+                    .chain(&drained.rescan)
                     .filter(|path| !mine.contains(path))
                     .cloned(),
             );
@@ -134,22 +141,22 @@ fn save_or_queue(
             hook.saved = Some(report);
             // The rest goes back in the queue before the drained files are forgotten, so a kill
             // in between leaves duplicates, never a lost path.
-            queue(control, &todo[done..], hook)?;
+            queue(dirs, &todo[done..], hook)?;
             drained.done()?;
         }
-        None => queue(control, paths, hook)?,
+        None => queue(dirs, paths, hook)?,
     }
     Ok(())
 }
 
-fn queue(control: &std::path::Path, paths: &[RepoPath], hook: &mut Hook) -> Result<()> {
+fn queue(dirs: &LayerDirs, paths: &[RepoPath], hook: &mut Hook) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    if append_pending(control, paths, HOOK_LOCK_WAIT)? {
+    if append_pending(dirs, paths, HOOK_LOCK_WAIT)? {
         hook.queued += paths.len();
     } else {
-        hook.dirty_since = Some(mark_dirty(control)?);
+        hook.dirty_since = Some(mark_dirty(&dirs.control)?);
     }
     Ok(())
 }

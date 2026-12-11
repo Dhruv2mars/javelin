@@ -23,7 +23,7 @@ use javelin_os::{FileLock, write_atomic};
 use crate::{
     Result,
     journal::{ChangeSource, Coverage},
-    lock::{SaveLock, claim_dirty, clear_claimed, dirty_since},
+    lock::{LockRef, SaveLock, claim_dirty, clear_claimed, dirty_since},
     scan::{Layer, Report, Session, Target, repo_paths},
     sink::SaveSink,
     stat::now_ns,
@@ -130,7 +130,7 @@ pub fn checkpoint(
     }
     session.reconcile(sink, Target::Paths(&paths), true)?;
     let report = session.close(sink, true)?;
-    let position = sink.checkpoint()?;
+    let position = sink.checkpoint(&session.lock)?;
     session.checkpointed(position)?;
     drop(session);
     if let Some(source) = source {
@@ -151,30 +151,40 @@ pub fn finish_pending(layer: Layer<'_>, sink: &mut dyn SaveSink) -> Result<Optio
     if pending_since(control)?.is_none() {
         return Ok(None);
     }
-    let (report, position) = full(layer, sink, true)?;
+    let (report, position) = full(layer, sink, true, None)?;
     Ok(position.map(|position| Checkpoint::Complete { position, report }))
 }
 
 /// The stat scan of the whole Layer behind [`crate::scan::scan_layer`]. A pending checkpoint
 /// it happens to cover is completed too.
 pub(crate) fn full_scan(layer: Layer<'_>, sink: &mut dyn SaveSink) -> Result<Report> {
-    Ok(full(layer, sink, false)?.0)
+    Ok(full(layer, sink, false, None)?.0)
 }
 
-fn full(
-    layer: Layer<'_>,
+/// [`crate::scan::scan_layer`] for a caller that already holds the save lock for a longer step
+/// (hibernate's reconcile, a narrow's check), so it can't change between the scan and the step.
+pub fn scan_held(layer: Layer<'_>, lock: &SaveLock, sink: &mut dyn SaveSink) -> Result<Report> {
+    Ok(full(layer, sink, false, Some(lock))?.0)
+}
+
+fn full<'a>(
+    layer: Layer<'a>,
     sink: &mut dyn SaveSink,
     checkpoint: bool,
+    held: Option<&'a SaveLock>,
 ) -> Result<(Report, Option<Position>)> {
     let control = &layer.dirs.control;
-    let lock = SaveLock::acquire(control)?;
+    let lock: LockRef<'a> = match held {
+        Some(lock) => lock.into(),
+        None => SaveLock::acquire(control)?.into(),
+    };
     // Everything marked dirty before this point is covered by the scan that starts now.
     claim_dirty(control)?;
     let mut session = Session::open(layer, lock, sink)?;
     session.reconcile(sink, Target::All, true)?;
     let report = session.close(sink, true)?;
     let position = if checkpoint || pending_since(control)?.is_some() {
-        let position = sink.checkpoint()?;
+        let position = sink.checkpoint(&session.lock)?;
         session.checkpointed(position)?;
         clear_pending(control)?;
         Some(position)

@@ -13,7 +13,7 @@ use javelin_capture::{
     lock::SaveLock,
     scan::SavedChange,
     scan_layer,
-    sink::{Recorded, SaveSink},
+    sink::Recorded,
     stat::lstat,
 };
 use javelin_model::{ContentId, Mode, Position};
