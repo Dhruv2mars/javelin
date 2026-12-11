@@ -255,7 +255,10 @@ impl QueueFolder {
             request.action = existing_request.action;
             replaced = true;
         }
-        self.create_queue_dir()?;
+        // The folder's own entry too, even if it exists: its creator may have died before
+        // flushing it, and this acknowledgement promises the Publish survives a power loss.
+        fs::create_dir_all(&self.queue)?;
+        flush_parent(&self.queue)?;
         write_atomic(&self.item(name), &encode(&request.freeze(), false), true)?;
         Ok(QueuedPublish {
             action: request.action,
@@ -533,6 +536,10 @@ fn create_durable_dir(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
+    flush_parent(dir)
+}
+
+fn flush_parent(dir: &Path) -> io::Result<()> {
     match dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         Some(parent) => flush_dir(parent),
         None => Ok(()),
@@ -815,6 +822,25 @@ mod tests {
         probe::take_flushed();
         queue.ensure_layer_item(&lock, layer).unwrap();
         let parent = queue.queue_dir().parent().unwrap().to_path_buf();
+        assert!(probe::take_flushed().contains(&parent));
+    }
+
+    #[test]
+    fn a_queued_publish_flushes_the_queue_folders_entry_even_when_the_folder_exists() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        // A creator killed after mkdir, before it flushed the parent.
+        fs::create_dir_all(queue.queue_dir()).unwrap();
+        let parent = queue.queue_dir().parent().unwrap().to_path_buf();
+        probe::take_flushed();
+        // The checkpoint path stays flush-free on an existing folder.
+        queue.ensure_layer_item(&lock, layer).unwrap();
+        queue.request_send_now(&lock, layer, Position(1)).unwrap();
+        assert!(probe::take_flushed().is_empty());
+        // The durable Publish path flushes the folder's own entry before it acknowledges.
+        queue.queue_publish(&lock, &request(layer, 1)).unwrap();
         assert!(probe::take_flushed().contains(&parent));
     }
 
