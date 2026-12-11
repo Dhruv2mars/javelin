@@ -47,8 +47,11 @@ pub fn flush_dir(dir: &Path) -> io::Result<()> {
 /// even across a kill. With `durable`, the new file and its folder are fully flushed before
 /// returning, so it also survives power loss.
 ///
-/// The temporary name is unique per process and call, so concurrent writers never share one;
-/// the last rename wins.
+/// The temporary file is a new sibling this call created, so concurrent writers never share
+/// one and a file this call did not create is never removed; the last rename wins.
+///
+/// Windows has no folder flush. A durable replace there asks for a write-through rename
+/// (`MOVEFILE_WRITE_THROUGH`), which returns once the rename is on disk.
 pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -60,24 +63,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> 
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let mut temp_name = name.to_os_string();
-    temp_name.push(format!(
-        ".tmp.{}.{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temp = dir.join(temp_name);
+    let (temp, mut file) = loop {
+        let mut temp_name = name.to_os_string();
+        temp_name.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = dir.join(temp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            // A killed process that had this ID left the name behind. It is not this call's
+            // file to remove or reuse: take the next name.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    // From here the temporary file is this call's own, and a failure removes it.
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
         file.write_all(bytes)?;
         if durable {
             full_flush(&file)?;
         }
         drop(file);
-        fs::rename(&temp, path)?;
+        replace(&temp, path, durable)?;
         if durable {
             flush_dir(dir)?;
         }
@@ -87,6 +96,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> 
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+#[cfg(not(windows))]
+fn replace(temp: &Path, path: &Path, _durable: bool) -> io::Result<()> {
+    fs::rename(temp, path)
+}
+
+#[cfg(windows)]
+fn replace(temp: &Path, path: &Path, durable: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    if !durable {
+        return fs::rename(temp, path);
+    }
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(temp), wide(path));
+    // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the call.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -112,6 +152,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(write_atomic(&dir.path().join("absent/x"), b"x", true).is_err());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_leftover_file_with_a_temporary_name_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record.json");
+        // Names a killed process with this ID could have left behind, for more calls than
+        // this test process makes.
+        let leftovers: Vec<_> = (0..200)
+            .map(|n| {
+                dir.path()
+                    .join(format!("record.json.tmp.{}.{n}", std::process::id()))
+            })
+            .collect();
+        for leftover in &leftovers {
+            fs::write(leftover, b"not this call's").unwrap();
+        }
+        write_atomic(&path, b"new", true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        for leftover in &leftovers {
+            assert_eq!(fs::read(leftover).unwrap(), b"not this call's");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 201);
     }
 
     #[test]
