@@ -165,10 +165,13 @@ fn chunks_another_kept_save_names_are_kept() {
 fn uploaded_never_moves_backward() {
     let sim = Sim::new();
     let (log, _) = open(&sim, Options::default());
-    assert_eq!(log.positions().unwrap().uploaded, Position::ZERO);
+    let read = || crate::uploaded::read(&*sim.disk(), &dir()).unwrap();
+    assert_eq!(read(), Position::ZERO);
     assert_eq!(set_uploaded(&sim, Position(10)), Position(10));
     assert_eq!(set_uploaded(&sim, Position(5)), Position(10));
-    assert_eq!(log.positions().unwrap().uploaded, Position(10));
+    assert_eq!(read(), Position(10));
+    // Status never reports an acknowledgement past the records it sees.
+    assert_eq!(log.positions().unwrap().uploaded, log.saved());
     assert_eq!(set_uploaded(&sim, Position(12)), Position(12));
     assert_eq!(
         crate::uploaded::read(&*sim.disk(), &dir()).unwrap(),
@@ -176,7 +179,7 @@ fn uploaded_never_moves_backward() {
     );
     // A damaged sidecar reads as nothing acknowledged, which keeps every byte.
     sim.put_file(&dir().join(crate::uploaded::UPLOADED_NAME), b"garbage");
-    assert_eq!(log.positions().unwrap().uploaded, Position::ZERO);
+    assert_eq!(read(), Position::ZERO);
 }
 
 #[test]
@@ -202,4 +205,43 @@ fn a_thousand_edits_of_one_file_reclaim_to_about_one_payload() {
         log.read_content(Position(1009)).unwrap(),
         ContentRead::Bytes(edit)
     );
+}
+
+#[test]
+fn reclaim_flushes_only_what_its_rewrites_need_and_a_kill_inside_it_is_reported() {
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, small());
+    for i in 0..40 {
+        save(&mut log, ["a", "b"][i % 2], &bytes(i as u64, 300)).unwrap();
+    }
+    checkpoint(&mut log).unwrap();
+    set_uploaded(&sim, log.saved());
+    let before = sim.flushes();
+    let report = log.reclaim(&[]).unwrap();
+    assert!(report.segments_rewritten >= 2, "{report:?}");
+    // The sidecar (file and folder), sealing the open segment (file, then the next one's
+    // folder entry), and two per rewrite: nothing more.
+    assert!(
+        sim.flushes() - before <= 4 + 2 * report.segments_rewritten as u64,
+        "{} flushes for {report:?}",
+        sim.flushes() - before
+    );
+    drop(log);
+
+    // A kill between two rewrites is reported, and leaves a whole log.
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, small());
+    for i in 0..40 {
+        save(&mut log, ["a", "b"][i % 2], &bytes(i as u64, 300)).unwrap();
+    }
+    checkpoint(&mut log).unwrap();
+    set_uploaded(&sim, log.saved());
+    sim.crash_on_nth(crate::sim::Call::Rename, 1);
+    assert!(log.reclaim(&[]).is_err());
+    drop(log);
+    sim.restart_after_kill();
+    let (mut log, report) = open(&sim, small());
+    assert!(report.interrupted_reclaim);
+    assert!(log.verify().unwrap().is_clean());
+    rebuildable(&mut log);
 }

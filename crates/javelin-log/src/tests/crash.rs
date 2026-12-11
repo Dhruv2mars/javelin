@@ -170,6 +170,8 @@ fn every_crash_point(restart: Restart) {
                 "crash point {at}, position {position}: {record:?} vs {want:?}"
             );
         }
+        // The Layer can be rebuilt offline from what survived.
+        rebuildable(&mut log);
         let check = log.verify().unwrap();
         assert!(
             check.is_clean(),

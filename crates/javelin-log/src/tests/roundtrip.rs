@@ -417,3 +417,45 @@ fn raw_frames_stop_at_the_byte_limit_but_always_make_progress() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_reused_chunk_has_the_length_the_log_holds() {
+    let sim = Sim::new();
+    let (mut log, _) = open(&sim, Options::default());
+    let abc = b"abc".to_vec();
+    let id = ContentId::of(&abc);
+    chunked(&mut log, "x", std::slice::from_ref(&abc)).unwrap();
+    let short = log.append(Append::Save(NewSave {
+        path: &path("y"),
+        mode: Mode::File,
+        content: id,
+        data: Data::Chunks(&[NewChunk {
+            id,
+            len: 2,
+            bytes: None,
+        }]),
+    }));
+    assert!(matches!(short, Err(Error::Invalid(_))), "{short:?}");
+    drop(log);
+
+    // A save on disk that records the chunk as 2 bytes is refused on read.
+    let forged = Record::Save(crate::Save {
+        path: path("y"),
+        mode: Mode::File,
+        content: id,
+        size: 2,
+        body: Body::Chunks(vec![crate::ChunkRef {
+            id,
+            len: 2,
+            local: true,
+        }]),
+    });
+    let segment = segment_files(&sim).pop().unwrap();
+    let mut bytes = sim.read_file(&segment).unwrap();
+    bytes.extend_from_slice(&forged.encode(Position(2)).unwrap());
+    sim.put_file(&segment, &bytes);
+    let (mut log, _) = open(&sim, Options::default());
+    assert_eq!(log.saved(), Position(2));
+    let read = log.read_content(Position(2));
+    assert!(matches!(read, Err(Error::Corrupt(_))), "{read:?}");
+}

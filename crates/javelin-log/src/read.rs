@@ -10,7 +10,7 @@ use javelin_model::{ContentId, Mode, Position, RepoPath};
 
 use crate::{
     Error, Result,
-    format::{self, Body, Kind, Record},
+    format::{self, Body, Kind, Record, segment},
     store::{self, Cursor, HEADER, SegState, Step, Store},
 };
 
@@ -137,7 +137,7 @@ pub struct Positions {
     pub saved: Position,
     /// The last checkpoint with capture complete: everything through it survives power loss.
     pub checkpointed: Position,
-    /// What the node has acknowledged.
+    /// What the node has acknowledged, as far as the log trusts it and at most `saved`.
     pub uploaded: Position,
 }
 
@@ -148,7 +148,9 @@ impl Store {
         Ok(Positions {
             saved: self.tail(),
             checkpointed: self.checkpointed,
-            uploaded: crate::uploaded::read(&*self.disk, &self.dir)?,
+            // Never past this view's tail: an acknowledgement beyond it names records this
+            // view doesn't hold (not yet read, or lost to power loss).
+            uploaded: crate::uploaded::read(&*self.disk, &self.dir)?.min(self.tail()),
         })
     }
 
@@ -207,14 +209,22 @@ impl Store {
         let save = record
             .save()
             .ok_or_else(|| Error::Invalid(format!("position {at} is not a save")))?;
-        let verified = |bytes: Vec<u8>, id: &ContentId| -> Result<Vec<u8>> {
+        // Every piece is checked against its hash and the length the save records: a hash
+        // alone would let a save hand out more or fewer bytes than its size.
+        let verified = |bytes: Vec<u8>, id: &ContentId, len: u64| -> Result<Vec<u8>> {
             id.verify(&bytes)
                 .map_err(|error| Error::Corrupt(format!("save {at}: {error}")))?;
+            if bytes.len() as u64 != len {
+                return Err(Error::Corrupt(format!(
+                    "save {at}: {id} is {} bytes where the save records {len}",
+                    bytes.len()
+                )));
+            }
             Ok(bytes)
         };
         let whole = |fetch: Fetch<'_>| -> Result<ContentRead> {
             Ok(match fetch(&save.content)? {
-                Some(bytes) => ContentRead::Bytes(verified(bytes, &save.content)?),
+                Some(bytes) => ContentRead::Bytes(verified(bytes, &save.content, save.size)?),
                 None => ContentRead::NotLocal {
                     content: save.content,
                     missing: vec![save.content],
@@ -223,7 +233,11 @@ impl Store {
         };
         let chunks = match &save.body {
             Body::Inline(bytes) => {
-                return Ok(ContentRead::Bytes(verified(bytes.clone(), &save.content)?));
+                return Ok(ContentRead::Bytes(verified(
+                    bytes.clone(),
+                    &save.content,
+                    save.size,
+                )?));
             }
             Body::Elsewhere | Body::Reclaimed { chunks: _ } if save.body.chunks().is_empty() => {
                 return whole(fetch);
@@ -235,10 +249,11 @@ impl Store {
         for chunk in chunks {
             let piece = match self.chunk(&chunk.id)? {
                 Some(piece) => Some(piece),
-                None => fetch(&chunk.id)?
-                    .map(|piece| verified(piece, &chunk.id))
-                    .transpose()?,
+                None => fetch(&chunk.id)?,
             };
+            let piece = piece
+                .map(|piece| verified(piece, &chunk.id, u64::from(chunk.len)))
+                .transpose()?;
             match piece {
                 Some(piece) if missing.is_empty() => bytes.extend_from_slice(&piece),
                 Some(_) => {}
@@ -251,7 +266,11 @@ impl Store {
                 missing,
             });
         }
-        Ok(ContentRead::Bytes(verified(bytes, &save.content)?))
+        Ok(ContentRead::Bytes(verified(
+            bytes,
+            &save.content,
+            save.size,
+        )?))
     }
 
     /// Reads every byte of the log and checks it all: headers, footers, whole-segment
@@ -276,10 +295,10 @@ impl Store {
             next = self.segs[i].first;
             let file = self.file(i)?;
             let len = file.len()?;
-            let mut header = [0; format::SEGMENT_HEADER];
+            let mut header = [0; segment::SEGMENT_HEADER];
             if len < HEADER
                 || file.read_exact_at(&mut header, 0).is_err()
-                || format::parse_segment_header(&header)
+                || segment::parse_segment_header(&header)
                     != Some((self.segs[i].first, self.segs[i].part))
             {
                 report.problems.push(problem("bad segment header".into()));

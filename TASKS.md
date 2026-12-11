@@ -24,13 +24,25 @@ Foundation (this branch):
   x86_64-unknown-linux-gnu and x86_64-pc-windows-gnu.
 
 Wave 1 (one branch, worktree, subagent and trail each; all branch from the foundation):
-- [ ] 1. Model: chunking, prolly-tree folders, version records, change lists (`feat/vcs-model`).
-- [ ] 2. The local save log (`feat/vcs-log`).
+- [x] 1. Model: chunking, prolly-tree folders, version records, change lists (`feat/vcs-model`,
+  trail 143). Evidence: 35 tests; 1M-entry tree built in 513 ms, one change writes 4 to 5 nodes,
+  a 100-path diff 3 to 7 ms, chunking 668 MB/s; checks for Linux, Windows and wasm32. Sol: three
+  rounds, S1 to S3 fixed for every read; open dispute on whether `diff` must validate the
+  subtrees it skips (hub decides; see the trail).
+- [ ] 2. The local save log (`feat/vcs-log`, trail 145). Built: 36 tests over the simulated-disk
+  fault model. Sol round 1 found 11 (reclaim and the uploaded mark trusting an unflushed tail,
+  reader handles across reclaim, the checkpoint reported before its flush); fixes in progress.
 - [ ] 3a. Layers: layout, clone create, base copy and index, budget, adaptive limits (`feat/vcs-layers`).
-- [ ] 3b. Trash queue with the byte check, hibernation, sparse scope (`feat/vcs-trash`).
+- [ ] 3b. Trash queue with the byte check, hibernation, sparse scope (`feat/vcs-trash`, trail 147).
+  Built: 48 tests, a SIGKILL at each step of a trash move, a drain, hibernation 1 to 8, reopen,
+  widen and narrow; hibernate to stub for 100k files p50 435 ms (target 2 s); checked drain 4.1k
+  to 5.6k files/s. Sol review running. Not built: close and the recovery folder, warm-folder
+  re-clone.
 - [ ] 4a. Capture: ignores, holds, guards, index and stat scan, save lock, hooks, checkpoints (`feat/vcs-capture`).
 - [ ] 4b. Change journals: FSEvents reader and cursors, the Linux fanotify watcher (`feat/vcs-journal`).
-- [ ] 5. Process model: sender, lock, queue items, OS retry job, node trait and mock (`feat/vcs-sender`).
+- [ ] 5. Process model: sender, lock, queue items, OS retry job, node trait and mock
+  (`feat/vcs-sender`, trail 146). Built: 53 tests over an injected clock. Sol review running.
+  Open: launchd did not start the job at load; check at a real login.
 
 Wave 2 (after wave 1 is integrated here):
 - [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
@@ -49,6 +61,29 @@ Conflicts between the existing code and the locked spec (the spec wins):
   append-only save log in segment files, and the hot save path never writes the local store.
 - Upload: the existing outbox (`src/outbox.rs`) uploads from the capturing command; the spec
   has one on-demand sender per machine and the logs themselves as the queue.
+- Version hash: `src/domain.rs` hashes the root tree into the version ID; the spec's version hash
+  covers the previous hash, number, publisher, source Layer, action ID, change list and
+  session-record hashes, not the root tree. `javelin_model::version` follows the spec.
+- Trees and chunking: `src/tree.rs` is one flat tree per version and `src/` has no chunking; the
+  spec has per-folder prolly trees and content-defined chunks above 4 MiB.
+- Framing: the outbox frames with SHA-256; the save log frames with CRC32C as the node draft says.
+- Trash: `src/workspace.rs` deletes Layer folders without records or a byte check; the spec's
+  trash queue replaces it.
+- Error codes: the spec's table has thirteen codes and none for bad input, a missing Layer,
+  damaged storage, a held lock, an I/O failure or an unsupported volume, though every error must
+  carry a code. `ErrorCode` adds `invalid_input`, `not_found`, `corrupt`, `busy`, `conflict`,
+  `io_error`, `unsupported` and `large_file_held` (the size-cap hold). The owner should confirm
+  these names in the spec before the agent interface ships.
+- Paths: a name only one platform cannot hold (a Windows device name, names differing only in
+  case) stays a valid repository path; the platform holds it when it materializes the Layer.
+  `RepoPath` refuses only what escapes the root or aliases `.javelin`.
+- Commands: `javelin status`, `sync` and `layer` talk to the current node. The new engine's
+  commands go under `javelin core` until the node protocol is locked and the old path is removed.
+
+Follow-ups found on the way:
+- Reference-root caching for tree reads belongs to the Layer runtime (model Sol S4).
+- The trash drain is single-threaded: 10 hibernated Layers drained in 279 to 346 s against 58 to
+  75 s deleting in place.
 
 ## Direction of 2026-10-26
 
