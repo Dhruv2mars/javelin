@@ -272,7 +272,9 @@ impl Reader {
             coverage: Coverage::Unbounded { reason },
         };
         let (read, end) = match outcome {
-            Some(ffi::Outcome::Done { events, boundary }) => {
+            Some(ffi::Outcome::Done {
+                events, boundary, ..
+            }) => {
                 let events: Vec<JournalEvent> = events
                     .into_iter()
                     .filter(|e| !e.path.starts_with(&self.watch_markers))

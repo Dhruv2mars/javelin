@@ -257,8 +257,8 @@ fn cf_array_of_paths(paths: &[PathBuf]) -> io::Result<CFRef> {
     Ok(array)
 }
 
-/// How long a stream may go on replaying history in the background after its reader gave up
-/// on it, before it is torn down anyway.
+/// How long a stream may go on in the background after its reader gave up on it, before it
+/// is torn down anyway.
 const ABANDONED_LIMIT: Duration = Duration::from_secs(30);
 
 /// How a read of the event stream ended.
@@ -269,6 +269,8 @@ pub enum Outcome {
     Done {
         events: Vec<RawEvent>,
         boundary: u64,
+        /// How long history replay, the marker's round trip and the flush took.
+        phases: [Duration; 3],
     },
     /// fseventsd was still replaying history at the deadline.
     HistoryTimeout,
@@ -349,7 +351,8 @@ pub fn read_events(
             let done = Arc::clone(&done);
             let phase = Arc::clone(&phase);
             move || {
-                let limit = Instant::now() + ABANDONED_LIMIT;
+                // Never give up before the caller does.
+                let limit = deadline.max(Instant::now() + ABANDONED_LIMIT);
                 let outcome = finish(&owned, &shared, &marker, &phase, limit);
                 owned.close();
                 let _ = std::fs::remove_file(&marker);
@@ -385,9 +388,11 @@ fn finish(
     phase: &std::sync::atomic::AtomicU8,
     limit: Instant,
 ) -> Outcome {
+    let start = Instant::now();
     if !wait_until(shared, limit, |c| c.history_done) {
         return Outcome::HistoryTimeout;
     }
+    let history = start.elapsed();
     phase.store(PHASE_BOUNDARY, std::sync::atomic::Ordering::Release);
     if std::fs::write(marker, b"").is_err() {
         return Outcome::BoundaryTimeout;
@@ -395,12 +400,18 @@ fn finish(
     if !wait_until(shared, limit, |c| c.events.iter().any(|e| e.path == marker)) {
         return Outcome::BoundaryTimeout;
     }
+    let round_trip = start.elapsed() - history;
     // SAFETY: the stream is started and only this thread uses it.
     unsafe { FSEventStreamFlushSync(stream.stream) };
+    let flush = start.elapsed() - history - round_trip;
     let mut collected = shared.collected.lock().unwrap_or_else(|e| e.into_inner());
     let events = std::mem::take(&mut collected.events);
     let boundary = events.iter().find(|e| e.path == marker).map_or(0, |e| e.id);
-    Outcome::Done { events, boundary }
+    Outcome::Done {
+        events,
+        boundary,
+        phases: [history, round_trip, flush],
+    }
 }
 
 fn wait_until(shared: &Shared, limit: Instant, ready: impl Fn(&Collected) -> bool) -> bool {

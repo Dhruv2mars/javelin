@@ -113,6 +113,37 @@ mod mac {
             percentile(&times, 1.0)
         );
 
+        // Where a read's time goes: history replay, the marker's round trip, the flush.
+        let phases_dir = root.join("phases");
+        fs::create_dir_all(&phases_dir).unwrap();
+        let watch = phases_dir.canonicalize().unwrap();
+        let mut phases: [Vec<Duration>; 3] = Default::default();
+        for i in 0..arg("PHASE_READS", 100) {
+            fs::write(watch.join(format!("w{i}")), b"x").unwrap();
+            let since = ffi::current_event_id();
+            let marker = watch.join(format!("marker{i}"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if let ffi::Outcome::Done { phases: p, .. } =
+                ffi::read_events(std::slice::from_ref(&watch), since, &marker, deadline).unwrap()
+            {
+                for (all, one) in phases.iter_mut().zip(p) {
+                    all.push(one);
+                }
+            }
+        }
+        for p in &mut phases {
+            p.sort();
+        }
+        println!(
+            "fsevents_phases reads={} history_p50_ms={:.2} history_p95_ms={:.2} marker_p50_ms={:.2} marker_p95_ms={:.2} flush_p50_ms={:.3}",
+            phases[0].len(),
+            percentile(&phases[0], 0.5),
+            percentile(&phases[0], 0.95),
+            percentile(&phases[1], 0.5),
+            percentile(&phases[1], 0.95),
+            percentile(&phases[2], 0.5)
+        );
+
         // 10,000 write-then-checkpoint pairs, spread over Layers in parallel. A pair misses
         // when its write is neither in the read nor routed to the pending file; a read that
         // didn't finish within the checkpoint budget counts as unbounded (a full scan).
