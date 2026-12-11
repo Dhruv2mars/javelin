@@ -227,6 +227,43 @@ fn a_process_working_inside_an_item_holds_the_whole_item() {
     assert_eq!(layout.drain().retired, [id]);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_open_folder_handle_inside_an_item_holds_the_whole_item() {
+    // A process holding a folder open inside the item can open files relative to it after the
+    // drainer's snapshot, so the whole item waits.
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    let id = trash_layer(&layout, Some(checked(&layout, &tracked_of(&TRACKED))));
+    let item = layout.trash.record(&id).unwrap().unwrap().trash_path;
+    let holder = Holder::spawn("read", &item.join("dir"));
+    let report = layout.drain();
+    assert_eq!(report.busy, [id]);
+    assert_eq!(tree(&item).len(), 3);
+    drop(holder);
+    assert_eq!(layout.drain().retired, [id]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_file_in_a_disposable_folder_is_not_deleted_while_a_process_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &[(".next/cache/x.bin", "cache")]);
+    // Held through a hard link outside the item, so only the per-file check can see it.
+    let outside = dir.path().join("link.bin");
+    fs::hard_link(layout.paths.folder.join(".next/cache/x.bin"), &outside).unwrap();
+    let id = trash_layer(&layout, Some(checked(&layout, &BTreeMap::new())));
+    let item = layout.trash.record(&id).unwrap().unwrap().trash_path;
+    let holder = Holder::spawn("write", &outside);
+    let report = layout.drain();
+    assert_eq!(report.busy, [id]);
+    assert!(item.join(".next/cache/x.bin").exists());
+    drop(holder);
+    assert_eq!(layout.drain().retired, [id]);
+}
+
 #[test]
 fn an_unrecorded_folder_in_the_trash_is_reported_and_left() {
     let dir = tempfile::tempdir().unwrap();

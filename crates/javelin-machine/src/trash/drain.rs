@@ -185,11 +185,12 @@ impl ItemDrain<'_> {
         }
         if self.check.is_some() {
             // One pass per item is enough: no tool knows a path inside the trash, so a writer
-            // must have opened its file before the move, and the pass sees it. A process whose
-            // working directory is inside could open files relatively, so it holds the item.
+            // must have opened its file before the move, and the pass sees it. A process that can
+            // open files inside without holding them yet (its working directory or an open
+            // folder inside, so relative opens) or one that can't be ruled out holds the whole
+            // item. Any holder of a file, read-only included, holds that file.
             let snapshot = Snapshot::take(self.options.uninspectable)?;
-            let used = snapshot.folder(&root)?;
-            if !used.cwd.is_empty() || !used.unknown.is_empty() {
+            if snapshot.folder(&root)?.may_open_inside() {
                 return Ok(false);
             }
             self.snapshot = Some(snapshot);
@@ -273,6 +274,14 @@ impl ItemDrain<'_> {
         match expected {
             Some(expected) => self.verify(abs, rel, &expected),
             None if disposable => {
+                let meta = match fs::symlink_metadata(abs) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+                    Err(error) => return Err(error),
+                };
+                if self.held(&meta) {
+                    return Ok(false);
+                }
                 freeze::remove_entry(abs, false)?;
                 self.unlinked();
                 Ok(true)
@@ -289,12 +298,7 @@ impl ItemDrain<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) => return Err(error),
         };
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.file(&before).in_use())
-        {
-            self.busy = true;
+        if self.held(&before) {
             return Ok(false);
         }
         if !stat_matches(&before, expected) {
@@ -312,6 +316,16 @@ impl ItemDrain<'_> {
         self.unlinked();
         kill::point("drain:unlinked");
         Ok(true)
+    }
+
+    /// Some process holds this file (by device and inode): it waits for a later drain.
+    fn held(&mut self, meta: &fs::Metadata) -> bool {
+        let held = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.file(meta).held());
+        self.busy |= held;
+        held
     }
 
     /// Moves a file to the Layer's stash under the Layer's save lock. A taken name keeps both.
