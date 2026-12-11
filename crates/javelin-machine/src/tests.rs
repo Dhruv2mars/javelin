@@ -161,31 +161,23 @@ fn files_of(changes: &[Change]) -> BTreeMap<String, ContentId> {
 
 /// The scope tests use where the volume can't clone: two folders and a file.
 fn scope() -> Scope {
-    Scope::Sparse {
-        prefixes: vec![
-            RepoPath::parse("pkg1").unwrap(),
-            RepoPath::parse("pkg3/src").unwrap(),
-            RepoPath::parse("README.md").unwrap(),
-        ],
-    }
+    Scope::sparse([
+        RepoPath::parse("pkg1").unwrap(),
+        RepoPath::parse("pkg3/src").unwrap(),
+        RepoPath::parse("README.md").unwrap(),
+    ])
 }
 
 /// Full where the volume clones, the sparse scope elsewhere.
 fn default_scope(machine: &Machine) -> Scope {
     match machine.volume().tier() {
-        Tier::Clone => Scope::Full,
+        Tier::Clone => Scope::full(),
         Tier::SparseOnly => scope(),
     }
 }
 
 fn in_scope(path: &str, scope: &Scope) -> bool {
-    match scope {
-        Scope::Full => true,
-        Scope::Sparse { prefixes } => {
-            let path = RepoPath::parse(path).unwrap();
-            prefixes.iter().any(|p| p.contains(&path))
-        }
-    }
+    scope.in_scope(&RepoPath::parse(path).unwrap())
 }
 
 /// Every file of `dir`, as repo paths to content IDs.
@@ -253,9 +245,11 @@ fn create_returns_its_id_with_the_record_durable_before_materializing() {
     );
     assert!(budget.reservations.is_empty());
     let index = f.repo.bases().index(1).unwrap();
-    let want = match &scope {
-        Scope::Full => index.entries(),
-        Scope::Sparse { prefixes } => index.scope_entries(prefixes).unwrap(),
+    let want = match scope.prefixes() {
+        None => index.entries(),
+        Some(prefixes) => index
+            .scope_entries(&prefixes.iter().cloned().collect::<Vec<_>>())
+            .unwrap(),
     };
     assert_eq!(record.entries, want);
 
@@ -940,7 +934,7 @@ fn child_entry() {
                 }
             };
             let scope = if var("SCOPE") == "full" {
-                Scope::Full
+                Scope::full()
             } else {
                 scope()
             };
@@ -1034,7 +1028,7 @@ fn assert_whole(f: &Fixture, scope: &Scope, step: &str) -> usize {
         let paths = f.repo.layout().layer(&record.id);
         assert!(!paths.work_partial().exists(), "{step}");
         assert_eq!(
-            tree_of(&paths.work_dir()),
+            tree_of(&paths.folder),
             expected(&f.files, scope),
             "{step}"
         );
@@ -1068,7 +1062,7 @@ fn a_create_killed_at_any_step_is_finished_or_removed_by_the_next_command() {
         Tier::SparseOnly => "sparse",
     };
     let scope = if scope_name == "full" {
-        Scope::Full
+        Scope::full()
     } else {
         scope()
     };

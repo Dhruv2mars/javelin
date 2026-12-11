@@ -90,7 +90,7 @@ impl Repo {
 
     /// The folder agents work in.
     pub fn work_dir(&self, id: &LayerId) -> PathBuf {
-        self.repo.layer(id).work_dir()
+        self.repo.layer(id).folder
     }
 
     /// Every Layer with a record, in ID order.

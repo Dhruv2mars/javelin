@@ -3,9 +3,10 @@
 //! n-th) time it reaches that point, so a test can stop a real process between any two steps
 //! without timing. `JAVELIN_MACHINE_PAUSE_AT` instead stops it there until the test writes a
 //! line to its stdin, so a test can act while the child is between two steps. Only this
-//! crate's own test build has them.
+//! crate's own test build has them, and builds with the `kill-points` feature, which the
+//! Layer runtime's tests turn on to stop a hibernation or a scope change between its steps.
 
-#[cfg(all(test, unix))]
+#[cfg(all(unix, any(test, feature = "kill-points")))]
 pub(crate) fn point(name: &str) {
     use std::sync::{Mutex, OnceLock};
 
@@ -55,6 +56,6 @@ pub(crate) fn point(name: &str) {
     }
 }
 
-#[cfg(not(all(test, unix)))]
+#[cfg(not(all(unix, any(test, feature = "kill-points"))))]
 #[inline(always)]
 pub(crate) fn point(_name: &str) {}

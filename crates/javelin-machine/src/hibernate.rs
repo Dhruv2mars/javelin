@@ -28,6 +28,7 @@ use javelin_os::{FileLock, flush_dir, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    LayerPaths,
     at::{self, Dir, Kind},
     procs::{FolderUse, Snapshot, Uninspectable},
     trash::{
@@ -62,20 +63,6 @@ const MARKER_NOTE: &[u8] =
     b"This Layer is hibernated: its files were put away to save disk entries.\n\
 Reopen it with `javelin layer open`, or run any javelin command in this folder.\n\
 Anything written here before then is kept and saved when it reopens.\n";
-
-/// One Layer's files and folders. `aside` must be on the folder's volume and absent between
-/// operations: hibernation parks the real folder there while it works, and reopen builds the
-/// new folder there.
-#[derive(Clone, Debug)]
-pub struct LayerPaths {
-    pub layer: LayerId,
-    pub folder: PathBuf,
-    pub aside: PathBuf,
-    pub stash: PathBuf,
-    pub save_lock: PathBuf,
-    /// The intent record file for this Layer's hibernate and reopen.
-    pub intent: PathBuf,
-}
 
 /// What only the caller knows about a Layer.
 #[derive(Clone, Copy, Debug)]
@@ -397,7 +384,21 @@ pub fn hibernate(
 ) -> io::Result<Outcome> {
     at::require("hibernation")?;
     // 1. The save lock.
-    let _save = FileLock::acquire(&paths.save_lock)?;
+    let save = FileLock::acquire(&paths.save_lock)?;
+    hibernate_held(paths, &save, trash, rules, reconciler, policy)
+}
+
+/// [`hibernate`] for a caller that already holds the Layer's save lock (`_save`, taken on
+/// `paths.save_lock`), so the reconciler can run its scan under that same lock.
+pub fn hibernate_held(
+    paths: &LayerPaths,
+    _save: &FileLock,
+    trash: &Trash,
+    rules: &Rules,
+    reconciler: &mut dyn Reconciler,
+    policy: Uninspectable,
+) -> io::Result<Outcome> {
+    at::require("hibernation")?;
     if let Some(recovered) = recover_locked(paths, trash)? {
         return Ok(Outcome::Recovered(recovered));
     }
@@ -756,7 +757,18 @@ pub fn reopen(
     rebuild: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<ReopenOutcome> {
     at::require("reopen")?;
-    let _save = FileLock::acquire(&paths.save_lock)?;
+    let save = FileLock::acquire(&paths.save_lock)?;
+    reopen_held(paths, &save, trash, rebuild)
+}
+
+/// [`reopen`] for a caller that already holds the Layer's save lock (`_save`).
+pub fn reopen_held(
+    paths: &LayerPaths,
+    _save: &FileLock,
+    trash: &Trash,
+    rebuild: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<ReopenOutcome> {
+    at::require("reopen")?;
     if let Some(recovered) = recover_locked(paths, trash)? {
         return Ok(ReopenOutcome::Recovered(recovered));
     }
@@ -847,6 +859,16 @@ fn restore(stash: &Dir, rel: &Path, folder: &Dir, copies: &mut Vec<PathBuf>) -> 
 pub fn recover(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recovered>> {
     at::require("hibernation's recovery")?;
     let _save = FileLock::acquire(&paths.save_lock)?;
+    recover_locked(paths, trash)
+}
+
+/// [`recover`] for a caller that already holds the Layer's save lock (`_save`).
+pub fn recover_held(
+    paths: &LayerPaths,
+    _save: &FileLock,
+    trash: &Trash,
+) -> io::Result<Option<Recovered>> {
+    at::require("hibernation's recovery")?;
     recover_locked(paths, trash)
 }
 

@@ -274,13 +274,9 @@ fn main() {
     drop(content);
     machine.budget().set_total(u64::MAX / 4).unwrap();
     // A scope of about 10k entries: 2 of the 20 top folders of a 100k-file base.
-    let scope = Scope::Sparse {
-        prefixes: (0..2)
-            .map(|p| RepoPath::parse(&format!("d{p}")).unwrap())
-            .collect(),
-    };
+    let scope = Scope::sparse((0..2).map(|p| RepoPath::parse(&format!("d{p}")).unwrap()));
     let full = if report.tier == Tier::Clone {
-        Scope::Full
+        Scope::full()
     } else {
         scope.clone()
     };

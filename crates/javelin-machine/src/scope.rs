@@ -409,7 +409,20 @@ pub fn widen(
     commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
 ) -> io::Result<Scope> {
     at::require("widen")?;
-    let _save = FileLock::acquire(target.save_lock)?;
+    let save = FileLock::acquire(target.save_lock)?;
+    widen_held(target, &save, current, add, content, commit)
+}
+
+/// [`widen`] for a caller that already holds the Layer's save lock (`_save`).
+pub fn widen_held(
+    target: &ScopeTarget<'_>,
+    _save: &FileLock,
+    current: &Scope,
+    add: &[RepoPath],
+    content: &mut dyn FnMut(&RepoPath, &Path) -> io::Result<()>,
+    commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
+) -> io::Result<Scope> {
+    at::require("widen")?;
     let to = current.widened(add);
     if &to == current {
         return Ok(to);
@@ -543,7 +556,25 @@ pub fn narrow(
     commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
 ) -> Result<(Scope, ItemId), NarrowError> {
     at::require("narrow")?;
-    let _save = FileLock::acquire(target.save_lock)?;
+    let save = FileLock::acquire(target.save_lock)?;
+    narrow_held(
+        target, &save, trash, current, remove, children, check, commit,
+    )
+}
+
+/// [`narrow`] for a caller that already holds the Layer's save lock (`_save`).
+#[allow(clippy::too_many_arguments)]
+pub fn narrow_held(
+    target: &ScopeTarget<'_>,
+    _save: &FileLock,
+    trash: &Trash,
+    current: &Scope,
+    remove: &[RepoPath],
+    children: &dyn Fn(Option<&RepoPath>) -> Vec<RepoPath>,
+    check: &mut dyn NarrowCheck,
+    commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
+) -> Result<(Scope, ItemId), NarrowError> {
+    at::require("narrow")?;
     // A prefix inside another moves with it; listing both would move the child first and
     // leave the parent's move to fail on the child's destination.
     let remove = canonical(remove);
@@ -634,7 +665,20 @@ pub fn recover(
     commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
 ) -> io::Result<bool> {
     at::require("scope recovery")?;
-    let _save = FileLock::acquire(target.save_lock)?;
+    let save = FileLock::acquire(target.save_lock)?;
+    recover_held(target, &save, trash, recorded, content, commit)
+}
+
+/// [`recover`] for a caller that already holds the Layer's save lock (`_save`).
+pub fn recover_held(
+    target: &ScopeTarget<'_>,
+    _save: &FileLock,
+    trash: &Trash,
+    recorded: &Scope,
+    content: &mut dyn FnMut(&RepoPath, &Path) -> io::Result<()>,
+    commit: &mut dyn FnMut(&Scope) -> io::Result<()>,
+) -> io::Result<bool> {
+    at::require("scope recovery")?;
     let intent = match fs::read(target.intent) {
         Ok(bytes) => serde_json::from_slice::<ScopeIntent>(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,

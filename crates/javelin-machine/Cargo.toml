@@ -20,5 +20,10 @@ thiserror = "2.0.21"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 
+[features]
+# Kill and pause points (src/trash/kill.rs) outside this crate's own tests: for the crash tests
+# of crates built on this one. Never in a release build.
+kill-points = []
+
 [dev-dependencies]
 tempfile = "3.27.0"

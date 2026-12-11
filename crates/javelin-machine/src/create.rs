@@ -45,7 +45,7 @@ pub struct CreateOptions {
 impl Default for CreateOptions {
     fn default() -> Self {
         Self {
-            scope: Scope::Full,
+            scope: Scope::full(),
             dependency_key: None,
             lazy: false,
         }
@@ -117,9 +117,9 @@ impl Repo {
     /// Folder entries a Layer of `scope` on `base` materializes.
     fn scope_entries(&self, base: u64, scope: &Scope) -> Result<u64> {
         let index = self.bases().index(base)?;
-        match scope {
-            Scope::Full => Ok(index.entries()),
-            Scope::Sparse { prefixes } => index.scope_entries(prefixes),
+        match scope.prefixes() {
+            None => Ok(index.entries()),
+            Some(prefixes) => index.scope_entries(&prefixes.iter().cloned().collect::<Vec<_>>()),
         }
     }
 
@@ -138,7 +138,7 @@ impl Repo {
         self.check(&self.repo.layers_dir())?;
         let volume = self.machine.volume();
         volume.require_space()?;
-        if options.scope == Scope::Full && volume.tier() == Tier::SparseOnly {
+        if options.scope.is_full() && volume.tier() == Tier::SparseOnly {
             return Err(Error::Unsupported(format!(
                 "a full Layer needs a volume that can clone; {} is sparse-only ({}). Create a \
                  sparse Layer, or run `javelin setup`",
@@ -156,7 +156,7 @@ impl Repo {
         let owner = Owner::current()?;
         // Spares to try, starting at a place this ID picks, so a burst of creates spreads
         // over the spares instead of all racing for the first.
-        let mut spares = if options.scope == Scope::Full && !options.lazy {
+        let mut spares = if options.scope.is_full() && !options.lazy {
             self.spares(base)?
         } else {
             Vec::new()
@@ -175,7 +175,7 @@ impl Repo {
         at(Step::Intent);
         let made = (|| -> Result<Created> {
             fs::create_dir(paths.dir())?;
-            for dir in [paths.log_dir(), paths.control_dir(), paths.stash_dir()] {
+            for dir in [paths.log_dir(), paths.control_dir(), paths.stash.clone()] {
                 fs::create_dir(dir)?;
             }
             at(Step::Folders);
@@ -217,7 +217,7 @@ impl Repo {
                     intent_record.write(&intent)?;
                 }
                 // The rename is the claim: of several creates, exactly one wins each spare.
-                if fs::rename(self.repo.spares_dir().join(name), paths.work_dir()).is_ok() {
+                if fs::rename(self.repo.spares_dir().join(name), &paths.folder).is_ok() {
                     at(Step::SpareClaimed);
                     self.machine.budget().claim_spare_charge(
                         &spare_key(self.repo.name().as_str(), name),
@@ -314,7 +314,7 @@ impl Repo {
             record.write(&paths.record())?;
             budget.commit(&reserved)?;
         }
-        if paths.work_dir().exists() {
+        if paths.folder.exists() {
             // A claimed spare, or a clone renamed into place by a materializer that died.
             record.state = LayerState::Live;
             record.write_unflushed(&paths.record())?;
@@ -347,16 +347,18 @@ impl Repo {
                 lease
             }
         };
-        let report = match &record.scope {
-            Scope::Full => clone::clone_tree(&lease.tree, &partial)?,
-            Scope::Sparse { prefixes } => {
-                clone::materialize_scope(&lease.tree, &partial, prefixes)?
-            }
+        let report = match record.scope.prefixes() {
+            None => clone::clone_tree(&lease.tree, &partial)?,
+            Some(prefixes) => clone::materialize_scope(
+                &lease.tree,
+                &partial,
+                &prefixes.iter().cloned().collect::<Vec<_>>(),
+            )?,
         };
         drop(lease);
         at(Step::Cloned);
         set_root_mode(&partial, 0o755)?;
-        fs::rename(&partial, paths.work_dir())?;
+        fs::rename(&partial, &paths.folder)?;
         javelin_os::flush_dir(paths.dir())?;
         at(Step::Renamed);
         record.state = LayerState::Live;
@@ -401,7 +403,7 @@ impl Repo {
                 Some(mut record) => {
                     if let Some(name) = &intent.spare
                         && record.state == LayerState::Materializing
-                        && paths.work_dir().exists()
+                        && paths.folder.exists()
                     {
                         self.machine.budget().claim_spare_charge(
                             &spare_key(self.repo.name().as_str(), name),

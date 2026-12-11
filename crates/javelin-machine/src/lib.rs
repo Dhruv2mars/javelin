@@ -106,7 +106,8 @@ pub use limits::{
     Slot, Slots, machine_is_idle, probe, rule,
 };
 pub use machine::{Machine, Repo};
-pub use record::{CreateIntent, LayerRecord, LayerState, Owner, Scope};
+pub use record::{CreateIntent, LayerRecord, LayerState, Owner};
+pub use scope::Scope;
 pub use spare::SPARES;
 pub use sys::{cores, cpu_free, ram_bytes};
 pub use volume::{Primitive, Space, Tier, Volume, VolumeReport, default_reserve};

@@ -214,7 +214,9 @@ pub struct Record {
     /// The item's folder in the trash.
     pub trash_path: PathBuf,
     pub shape: Shape,
-    /// The dependency key, for evictions.
+    /// The dependency key, for evictions. For other items, the budget charge the item's
+    /// entries stay under until they are unlinked, when the item was charged under a key of
+    /// its own (see [`crate::hooks::Trash`]).
     pub key: Option<String>,
     /// None for items deleted unchecked: evictions, spare clones, old bases, build trees.
     pub check: Option<ByteCheck>,
