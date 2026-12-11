@@ -385,6 +385,11 @@ impl Repo {
         let mut live_intents = std::collections::HashSet::new();
         for entry in fs::read_dir(self.repo.intents_dir())? {
             let path = entry?.path();
+            // Another process's intent mid-write is a temporary sibling of its final name: not
+            // an intent yet, and not this process's to read or remove.
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
             let Some(intent) = CreateIntent::read(&path)? else {
                 continue;
             };

@@ -622,6 +622,23 @@ fn a_base_swap_is_atomic_for_concurrent_creates() {
 }
 
 #[test]
+fn recovery_leaves_another_process_intent_that_is_still_being_written() {
+    let f = fixture();
+    let mut drain = Drain::new(&f.machine);
+    let layout = f.machine.layout().repo(&RepoName::parse("app").unwrap());
+    // A concurrent create between opening its intent's temporary file and writing it.
+    let id = LayerId::generate().unwrap();
+    let mut temp = layout.create_intent(&id).into_os_string();
+    temp.push(".tmp.4242.0");
+    fs::write(&temp, b"").unwrap();
+    f.repo.recover(&mut drain).unwrap();
+    assert!(
+        Path::new(&temp).exists(),
+        "another writer's file was touched"
+    );
+}
+
+#[test]
 fn a_base_build_killed_midway_is_undone_and_a_finished_one_is_kept() {
     let f = fixture();
     let mut drain = Drain::new(&f.machine);
