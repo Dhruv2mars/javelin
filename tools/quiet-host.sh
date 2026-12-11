@@ -6,61 +6,44 @@
 #   tools/quiet-host.sh COMMAND [ARGS...]
 #
 # It refuses, exit 75 and "host busy: ..." on stderr, without running COMMAND when another
-# timing run holds the host lock or the 1-minute load average is above the limit. COMMAND's
-# stdout is held back until it ends and printed only when this run still holds the lock, so a
-# refused or interrupted run never prints a timing. Its stderr and exit status pass through.
+# timing run holds the host lock, the 1-minute load average is above the limit, or the load
+# cannot be read. Otherwise COMMAND replaces this process and keeps the lock until it and
+# every process it started have exited.
 #
 #   JAVELIN_QUIET_MAX_LOAD  load average limit (default: the number of CPUs)
 #   JAVELIN_QUIET_WAIT      seconds to wait for the lock and a quiet host before refusing (0)
-#   JAVELIN_QUIET_LOCK      the lock (default /tmp/javelin-timing.lock, one per host)
+#   JAVELIN_QUIET_LOCK      the lock file (default /tmp/javelin-timing.lock, one per host)
 #
-# The lock is a symlink whose target is the owner's PID, created atomically by ln -s. A lock
-# whose owner is no longer running is removed. macOS has no flock(1).
-set -uo pipefail
-
+# The lock is flock(2) on that file, which the kernel drops when its holders exit, so a dead
+# run leaves no lock behind. macOS has no flock(1); Perl, on macOS and Linux, has flock.
+set -euo pipefail
 if (( $# == 0 )); then echo "usage: tools/quiet-host.sh COMMAND [ARGS...]" >&2; exit 64; fi
-lock=${JAVELIN_QUIET_LOCK:-/tmp/javelin-timing.lock}
 max_load=${JAVELIN_QUIET_MAX_LOAD:-$(getconf _NPROCESSORS_ONLN)}
-deadline=$((SECONDS + ${JAVELIN_QUIET_WAIT:-0}))
-
-load() { # the 1-minute load average
-  if [[ -r /proc/loadavg ]]; then cut -d' ' -f1 /proc/loadavg
-  else sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1}'; fi
+exec perl -e '
+use strict; use warnings; use Fcntl qw(:flock F_SETFD);
+my ($max, @cmd) = @ARGV;
+my $lock = $ENV{JAVELIN_QUIET_LOCK} // "/tmp/javelin-timing.lock";
+my $deadline = time + ($ENV{JAVELIN_QUIET_WAIT} // 0);
+sub refuse { print STDERR "host busy: $_[0]; no timing reported\n"; exit 75 }
+sub busy { refuse($_[0]) if time >= $deadline; sleep 1 }
+sub load {
+  my $line;
+  if (open(my $f, "<", "/proc/loadavg")) { $line = <$f> }
+  else { $line = qx(sysctl -n vm.loadavg 2>/dev/null) }
+  return defined $line && $line =~ /([0-9]+(?:\.[0-9]+)?)/ ? $1 : undef;
 }
-
-busy() { # REASON: wait, or refuse once the wait is over
-  if (( SECONDS >= deadline )); then echo "host busy: $1; no timing reported" >&2; exit 75; fi
-  sleep 1
+open(my $fh, "+>>", $lock) or refuse("cannot open $lock: $!");
+while (1) {
+  if (!flock($fh, LOCK_EX | LOCK_NB)) {
+    seek($fh, 0, 0); my $owner = <$fh> // "?"; chomp $owner;
+    busy("another timing run (PID $owner) holds $lock"); next;
+  }
+  my $now = load() // refuse("cannot read the load average");
+  last if $now <= $max;
+  flock($fh, LOCK_UN);
+  busy("load average $now is above $max");
 }
-
-owned() { [[ "$(readlink "$lock" 2>/dev/null)" == "$$" ]]; }
-
-out=
-release() { owned && rm -f "$lock"; [[ -n $out ]] && rm -f "$out"; }
-trap release EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-while :; do
-  if ln -s "$$" "$lock" 2>/dev/null; then
-    now=$(load)
-    if awk -v l="$now" -v m="$max_load" 'BEGIN { exit !(l <= m) }'; then break; fi
-    rm -f "$lock"
-    busy "load average $now is above $max_load"
-    continue
-  fi
-  owner=$(readlink "$lock" 2>/dev/null) || continue
-  if [[ $owner =~ ^[0-9]+$ ]] && ! kill -0 "$owner" 2>/dev/null && ! ps -p "$owner" >/dev/null 2>&1; then
-    # A stale lock: remove it only if it still names the same dead owner.
-    [[ "$(readlink "$lock" 2>/dev/null)" == "$owner" ]] && rm -f "$lock"
-    continue
-  fi
-  busy "another timing run (PID $owner) holds $lock"
-done
-
-out=$(mktemp "${TMPDIR:-/tmp}/quiet-host.XXXXXX")
-"$@" > "$out"
-code=$?
-if ! owned; then echo "host busy: lost $lock during the run; no timing reported" >&2; exit 75; fi
-cat "$out"
-exit "$code"
+truncate($fh, 0); syswrite($fh, "$$\n");
+fcntl($fh, F_SETFD, 0) or refuse("cannot pass the lock on: $!");
+exec { $cmd[0] } @cmd or do { print STDERR "cannot run $cmd[0]: $!\n"; exit 127 };
+' -- "$max_load" "$@"

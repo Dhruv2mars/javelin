@@ -220,10 +220,10 @@ every push (`.buildkite/pipeline.yml`).
 
 ## Timings serialized on the host (t3/serialize-host-timing-probes, 2026-12-11)
 
-- [x] `tools/quiet-host.sh`: one host-wide lock (symlink to the owner PID, stale owners
-  cleared) and a load-average limit; refuses with exit 75 `host busy` instead of reporting
+- [x] `tools/quiet-host.sh`: one host-wide flock (held by the probe itself, so a dead
+  run leaves none) and a load-average limit; refuses with exit 75 `host busy` instead of reporting
   a timing taken under contention. Tests: `tools/ci/quiet-host.test.ts` (two probes at once,
-  wait mode, load refusal, stale lock, lost lock). Found: VCS wave timings (#222, #241, #203)
+  wait mode, load refusal, leftover lock file, lock kept by the probe's children). Found: VCS wave timings (#222, #241, #203)
   were invalidated by other agents' runs on the same Mac.
 - [ ] Probe scripts on the VCS branches (`tools/vcs-probes/{layers,capture,journal,model,
   log,sender,trash}.sh`, not on main yet) `exec` their probe through `tools/quiet-host.sh`

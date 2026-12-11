@@ -69,10 +69,10 @@ ignored `*_bench` tests, `examples/capture_bench`, layer-bench, storage-bench) t
 binary through it after the build:
 
 ```sh
-tools/quiet-host.sh cargo test --locked --release --test publish_bench -- --ignored
+tools/quiet-host.sh cargo test --locked --release --test publish_bench -- --ignored --nocapture
 ```
 
-It takes one host-wide lock and refuses (exit 75, `host busy`) when another timing run
+It takes one host-wide lock, held until the probe and everything it started exit, and refuses (exit 75, `host busy`) when another timing run
 holds it or the load average is above the CPU count, so a timing it prints was taken with
 the host to itself. `JAVELIN_QUIET_WAIT=SECONDS` waits instead of refusing at once. CI's
 bench jobs run on runners of their own and do not need it.

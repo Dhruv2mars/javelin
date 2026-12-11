@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -38,7 +38,6 @@ test("two probes started together: the second refuses and reports no timing", as
   expect(refused.code).toBe(75);
   expect(refused.out).toBe("");
   expect(refused.err).toContain("host busy: another timing run");
-  expect(existsSync(lock)).toBe(false);
 });
 
 test("with a wait, the second probe runs after the first, never beside it", async () => {
@@ -57,23 +56,22 @@ test("a load average above the limit refuses before the probe runs", async () =>
   expect(r.out).toBe("");
   expect(r.err).toMatch(/host busy: load average [0-9.]+ is above -1/);
   expect(existsSync(join(dir, "runs"))).toBe(false);
-  expect(existsSync(lock)).toBe(false);
 });
 
-test("a lock left by a process that is gone is cleared", async () => {
-  const dead = Bun.spawnSync(["bash", "-c", "echo $$"]).stdout.toString().trim();
-  symlinkSync(dead, lock);
+test("a lock file left by an earlier run does not block the next one", async () => {
+  writeFileSync(lock, "1\n");
   const r = await run(probe("a", 0));
   expect(r.code).toBe(0);
   expect(r.out).toBe("create p50_ms=1.00\n");
 });
 
-test("a probe that loses the lock mid-run reports no timing", async () => {
-  const r = await run(`rm ${lock}; ln -s 1 ${lock}; echo "create p50_ms=1.00"`);
-  expect(r.code).toBe(75);
-  expect(r.out).toBe("");
-  expect(r.err).toContain("lost");
-  expect(readlinkSync(lock)).toBe("1");
+test("a process the probe started keeps the lock after the probe exits", async () => {
+  const first = await run("sleep 2 >/dev/null 2>&1 & echo started");
+  expect(first.out).toBe("started\n");
+  const second = await run(probe("b", 0));
+  expect(second.code).toBe(75);
+  expect(second.out).toBe("");
+  expect(second.err).toContain("host busy: another timing run");
 });
 
 test("the probe's exit status passes through", async () => {
