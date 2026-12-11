@@ -39,6 +39,7 @@ use javelin_model::{ErrorCode, RepoPath};
 pub use scan::{Guards, Layer, LayerDirs, Report, Settings, holds, release, scan_layer};
 pub use secret::{Allowlist, Finding, Fingerprint};
 pub use sink::{Change, MemorySink, SaveSink};
+pub use snapshot::READ_WINDOW_NS;
 pub use stat::Stat;
 
 #[derive(Debug, thiserror::Error)]

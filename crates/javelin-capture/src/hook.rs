@@ -132,9 +132,13 @@ fn save_or_queue(
                 hook.dirty_since = Some(mark_dirty(control)?);
             }
             hook.saved = Some(report);
-            // The rest goes back in the queue before the drained files are forgotten, so a kill
-            // in between leaves duplicates, never a lost path.
-            queue(control, &todo[done..], hook)?;
+            // The rest, and what couldn't be read yet, go back in the queue before the drained
+            // files are forgotten, so a kill in between leaves duplicates, never a lost path.
+            let mut rest = todo[done..].to_vec();
+            if let Some(report) = &hook.saved {
+                rest.extend(report.unread());
+            }
+            queue(control, &rest, hook)?;
             drained.done()?;
         }
         None => queue(control, paths, hook)?,
