@@ -4,6 +4,7 @@ mod e2e;
 mod hibernation;
 mod kills;
 mod many;
+mod outside;
 mod publish;
 mod publish_kills;
 mod rebuild;

@@ -13,7 +13,7 @@ use std::{
 };
 
 use javelin_capture::{
-    LayerDirs, LayerIndex, MemoryBase, MemorySink, Settings, Stat,
+    LayerDirs, LayerIndex, MemoryBase, MemorySink, READ_WINDOW_NS, Settings, Stat,
     hook::on_paths,
     index::{IndexEntry, Known},
     scan_layer,
@@ -230,6 +230,40 @@ fn main() {
         println!(
             "hook_exact files={n} index_entries={entries} runs=50 p50_ms={p50:.2} p95_ms={p95:.2} queued_per_run={}",
             queued / 50
+        );
+    }
+
+    // Exact-path hooks on files last written more than the read window ago: what the next
+    // call costs when a volume without clones or exclusive opens queued the fresh edit.
+    for n in [1usize, 10, 100] {
+        let runs = 20;
+        let batches: Vec<Vec<PathBuf>> = (0..runs)
+            .map(|run| {
+                (0..n)
+                    .map(|k| {
+                        let path = dirs
+                            .folder
+                            .join(rel((50_000 + (n * runs + run) * 100 + k) % args.files));
+                        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                        writeln!(file, "aged edit {run}").unwrap();
+                        path
+                    })
+                    .collect()
+            })
+            .collect();
+        std::thread::sleep(Duration::from_nanos(READ_WINDOW_NS as u64 + 200_000_000));
+        let mut costs = Vec::new();
+        let mut saved = 0;
+        for paths in &batches {
+            let at = Instant::now();
+            let hook = on_paths(layer(), &mut sink, paths).unwrap();
+            costs.push(at.elapsed());
+            saved += hook.saved.map_or(0, |report| report.saved.len());
+        }
+        let (p50, p95) = pct(costs);
+        println!(
+            "hook_aged files={n} index_entries={entries} runs={runs} p50_ms={p50:.2} p95_ms={p95:.2} saved_per_run={}",
+            saved / runs
         );
     }
 

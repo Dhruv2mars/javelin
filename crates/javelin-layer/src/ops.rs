@@ -25,9 +25,10 @@ use crate::{
     Error, Result,
     base::MappedBase,
     error::machine_io,
-    kill, rebuild,
+    kill,
+    outside::{KeptSink, Scoped},
+    rebuild,
     runtime::{Ctx, Runtime, capture_dirs, item_key},
-    sink::LogSink,
     tree::tree,
 };
 
@@ -106,14 +107,14 @@ struct Reconcile<'a> {
     ctx: &'a Ctx,
     base: &'a MappedBase,
     lock: &'a SaveLock,
-    sink: &'a mut LogSink,
+    scoped: &'a Scoped<'a>,
+    sink: &'a mut KeptSink<'a>,
 }
 
 impl Reconcile<'_> {
     fn scan_folder(&mut self, folder: &Path) -> io::Result<javelin_capture::Report> {
         let dirs = capture_dirs(&self.ctx.paths, folder);
-        let scope = &self.ctx.record.scope;
-        let in_scope = |path: &RepoPath| scope.in_scope(path);
+        let in_scope = self.scoped.in_scope();
         let layer = Layer::new(&dirs, self.base, &self.runtime.settings).with_scope(&in_scope);
         scan_held(layer, self.lock, self.sink).map_err(|error| io::Error::other(error.to_string()))
     }
@@ -124,13 +125,12 @@ impl Reconcile<'_> {
         &mut self,
         prefixes: Option<&[RepoPath]>,
     ) -> io::Result<BTreeMap<RepoPath, Expected>> {
-        let state = self.sink.with_log(self.lock, |log| log.state())?;
+        let state = self.sink.inner.with_log(self.lock, |log| log.state())?;
         let base_prefixes: Option<Vec<RepoPath>> = match prefixes {
             Some(prefixes) => Some(prefixes.to_vec()),
             None => self
-                .ctx
-                .record
-                .scope
+                .scoped
+                .scope()
                 .prefixes()
                 .map(|set| set.iter().cloned().collect()),
         };
@@ -163,7 +163,7 @@ impl Reconciler for Reconcile<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.sink.flush(self.lock).map(drop)
+        self.sink.inner.flush(self.lock).map(drop)
     }
 }
 
@@ -183,6 +183,10 @@ impl NarrowCheck for Reconcile<'_> {
 
     fn expected(&mut self, prefixes: &[RepoPath]) -> io::Result<BTreeMap<RepoPath, Expected>> {
         Reconcile::expected(self, Some(prefixes))
+    }
+
+    fn recorded(&mut self, _before: &Scope) -> io::Result<Scope> {
+        Ok(self.scoped.scope())
     }
 }
 
@@ -235,14 +239,19 @@ impl Runtime {
         }
         let lock = SaveLock::acquire(&ctx.dirs.control)?;
         kill::point("hibernate:locked");
+        // Read again under the lock: another process may have changed the scope since.
+        let mut record = self.repo.layer(id)?;
         let base = self.base(&ctx)?;
-        let mut sink = self.sink(&ctx);
+        // The scan reads the renamed folder while the stub stands in the Layer's place.
+        let scoped = Scoped::new(self, &ctx.paths, &ctx.paths.aside, &record.scope);
+        let mut sink = scoped.sink(self.sink(&ctx));
         let outcome = {
             let mut reconcile = Reconcile {
                 runtime: self,
                 ctx: &ctx,
                 base: &base,
                 lock: &lock,
+                scoped: &scoped,
                 sink: &mut sink,
             };
             hibernate::hibernate_held(
@@ -254,7 +263,6 @@ impl Runtime {
                 Uninspectable::OtherUsersIgnored,
             )?
         };
-        let mut record = ctx.record.clone();
         match outcome {
             Outcome::Hibernated {
                 item,
@@ -301,10 +309,12 @@ impl Runtime {
             &mut self.pressure(Some(*id)),
         )?;
         let lock = SaveLock::acquire(&ctx.dirs.control)?;
+        // Read again under the lock: another process may have changed the scope since.
+        let mut record = self.repo.layer(id)?;
         let lease = self
             .repo
             .bases()
-            .lease_version(ctx.record.base)?
+            .lease_version(record.base)?
             .ok_or_else(|| {
                 Error::refused(
                     ErrorCode::NotFound,
@@ -314,7 +324,7 @@ impl Runtime {
                     ),
                 )
             })?;
-        let scope = ctx.record.scope.clone();
+        let scope = record.scope.clone();
         let log = paths.log_dir();
         let mut make = |dst: &Path| {
             kill::point("reopen:rebuilding");
@@ -327,7 +337,6 @@ impl Runtime {
             ReopenOutcome::NotHibernated => hibernate::Recovered::default(),
         };
         kill::point("reopen:returned");
-        let mut record = ctx.record.clone();
         if paths.folder.join(hibernate::MARKER).exists() {
             // A recovered earlier operation left it hibernated: give the room back.
             budget.release(&reserved)?;
@@ -337,6 +346,7 @@ impl Runtime {
         }
         budget.commit(&reserved)?;
         self.become_live(paths, &mut record)?;
+        self.write_marker(&paths.folder, &record)?;
         drop(lock);
         let ctx = Ctx { record, ..ctx };
         self.save_handed_back(&ctx, &recovered.unsaved)?;
@@ -372,6 +382,18 @@ impl Runtime {
         record: &mut LayerRecord,
         to: &Scope,
     ) -> Result<()> {
+        self.commit_scope_at(paths, &paths.folder, record, to)
+    }
+
+    /// [`Runtime::commit_scope`] with the marker in `folder`: the Layer's own, or the one
+    /// hibernation renamed aside while its stub stands in the Layer's place.
+    pub(crate) fn commit_scope_at(
+        &self,
+        paths: &LayerPaths,
+        folder: &Path,
+        record: &mut LayerRecord,
+        to: &Scope,
+    ) -> Result<()> {
         let index = self.repo.bases().index(record.base)?;
         let entries = match to.prefixes() {
             None => index.entries(),
@@ -384,9 +406,9 @@ impl Runtime {
             .budget()
             .recharge_layer(paths.layer, entries, paths.dir())?;
         if to.is_full() {
-            scope::remove_marker(&paths.folder)?;
+            scope::remove_marker(folder)?;
         } else {
-            scope::write_marker(&paths.folder, index.entries().saturating_sub(entries))?;
+            scope::write_marker(folder, index.entries().saturating_sub(entries))?;
         }
         Ok(())
     }
@@ -408,7 +430,7 @@ impl Runtime {
         let ctx = self.enter(id)?;
         self.require_live(&ctx)?;
         let paths = &ctx.paths;
-        let mut record = ctx.record.clone();
+        let record = &ctx.record;
         let to = record.scope.widened(add);
         if to == record.scope {
             return Ok(to);
@@ -425,6 +447,8 @@ impl Runtime {
         request.on_stale = javelin_machine::StaleRule::Release;
         let reserved = budget.admit(&request, &mut self.pressure(Some(*id)))?;
         let lock = SaveLock::acquire(&ctx.dirs.control)?;
+        // Read again under the lock: a save outside the scope may have widened it since.
+        let mut record = self.repo.layer(id)?;
         let stage = self.stager(&record)?;
         let staging = paths.scope_staging();
         let intent = paths.scope_intent();
@@ -454,9 +478,11 @@ impl Runtime {
         self.require_live(&ctx)?;
         let paths = &ctx.paths;
         let lock = SaveLock::acquire(&ctx.dirs.control)?;
+        // Read again under the lock: a save outside the scope may have widened it since.
+        let mut record = self.repo.layer(id)?;
         let base = self.base(&ctx)?;
-        let mut sink = self.sink(&ctx);
-        let mut record = ctx.record.clone();
+        let scoped = Scoped::new(self, paths, &paths.folder, &record.scope);
+        let mut sink = scoped.sink(self.sink(&ctx));
         let from = record.scope.clone();
         let staging = paths.scope_staging();
         let intent = paths.scope_intent();
@@ -467,6 +493,7 @@ impl Runtime {
             ctx: &ctx,
             base: &base,
             lock: &lock,
+            scoped: &scoped,
             sink: &mut sink,
         };
         let mut commit = |to: &Scope| {

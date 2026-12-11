@@ -151,8 +151,9 @@ impl Holds {
             match data {
                 Data::Bytes(bytes) => {
                     let temp = target.with_extension("tmp");
-                    fs::write(&temp, bytes)?;
-                    fs::rename(&temp, &target)?;
+                    fs::write(&temp, bytes).map_err(|error| in_stash(error, "writing", &temp))?;
+                    fs::rename(&temp, &target)
+                        .map_err(|error| in_stash(error, "renaming into", &target))?;
                 }
                 Data::File(scratch) => {
                     let source = scratch.keep();
@@ -225,20 +226,25 @@ impl Holds {
             // cache, so it covers the files fsync already handed to the drive.
             let last = self.unflushed.len() - 1;
             for (n, path) in self.unflushed.iter().enumerate() {
-                let file = File::open(path)?;
-                if n == last {
-                    full_flush(&file)?
-                } else {
-                    file.sync_all()?
-                }
+                let flushed = open_to_flush(path).and_then(|file| {
+                    if n == last {
+                        full_flush(&file)
+                    } else {
+                        file.sync_all()
+                    }
+                });
+                flushed.map_err(|error| in_stash(error, "flushing", path))?;
             }
-            flush_dir(&self.stash.join(HELD))?;
+            let held = self.stash.join(HELD);
+            flush_dir(&held).map_err(|error| in_stash(error, "flushing", &held))?;
             self.unflushed.clear();
         }
         if self.changed {
             fs::create_dir_all(&self.stash)?;
             let bytes = serde_json::to_vec(&self.record).map_err(io::Error::other)?;
-            write_atomic(&self.stash.join(HOLDS), &bytes, true)?;
+            let record = self.stash.join(HOLDS);
+            write_atomic(&record, &bytes, true)
+                .map_err(|error| in_stash(error, "replacing", &record))?;
             self.changed = false;
         }
         Ok(())
@@ -276,6 +282,23 @@ impl Holds {
         }
         Ok(())
     }
+}
+
+/// Opens a stash file for a flush. Windows flushes only through a handle with write access
+/// (FlushFileBuffers refuses a read-only one with "Access is denied"); Unix flushes any
+/// descriptor, and a stashed clone may keep its source's read-only mode, so it is opened
+/// read-only there.
+fn open_to_flush(path: &Path) -> io::Result<File> {
+    if cfg!(windows) {
+        fs::OpenOptions::new().write(true).open(path)
+    } else {
+        File::open(path)
+    }
+}
+
+/// Names the stash file and the step in an I/O error, so a failure says where it happened.
+fn in_stash(error: io::Error, doing: &str, path: &Path) -> io::Error {
+    io::Error::new(error.kind(), format!("{doing} {}: {error}", path.display()))
 }
 
 #[cfg(test)]

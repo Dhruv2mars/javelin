@@ -299,11 +299,13 @@ impl Runtime {
                 ));
             }
         };
-        if !report.uncertain.is_empty() {
+        // A complete checkpoint has nothing unread; this holds even if capture's rule changes.
+        let unread = report.unread();
+        if !unread.is_empty() {
             return Err(blocked(
                 ErrorCode::PendingCapture,
-                "these paths kept changing while they were read; publish again once they settle",
-                report.uncertain,
+                "these paths were still being written when they were read; publish again once they settle",
+                unread,
             ));
         }
         let held = holds(&ctx.dirs.stash)?;
