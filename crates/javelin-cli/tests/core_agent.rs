@@ -37,7 +37,7 @@ const LAYER_STATUS_FIELDS: [&str; 18] = [
 #[test]
 fn a_layer_is_created_hooked_checkpointed_synced_hibernated_and_reopened() {
     let root = Root::new(BASE);
-    let created = root.run(&["layer", "create"]);
+    let created = root.create(&[]);
     let result = created.result();
     assert_eq!(
         keys(result),
@@ -56,7 +56,7 @@ fn a_layer_is_created_hooked_checkpointed_synced_hibernated_and_reopened() {
         ]
     );
     assert_eq!(result["state"], "live");
-    assert_eq!(result["scope"], "full");
+    assert_eq!(result["scope"], root.whole_scope());
     assert_eq!(result["materialized"], true);
     assert_eq!(result["base"], 1);
     let layer = result["layer"].as_str().unwrap().to_owned();
@@ -132,7 +132,7 @@ fn a_layer_is_created_hooked_checkpointed_synced_hibernated_and_reopened() {
         ]
     );
     assert_eq!(keys(&status["layer"]), LAYER_STATUS_FIELDS);
-    assert_eq!(status["layer"]["shape"], "full");
+    assert_eq!(status["layer"]["shape"], root.whole_shape());
     assert_eq!(status["layer"]["saved"], 3);
     assert_eq!(status["layer"]["checkpointed"], 3);
     assert_eq!(status["layer"]["uploaded"], 0);
@@ -437,13 +437,13 @@ fn a_deleted_folder_is_rebuilt_from_base_and_log() {
 #[test]
 fn a_lazy_layer_is_materialized_on_first_use() {
     let root = Root::new(BASE);
-    let created = root.run(&["layer", "create", "--lazy"]);
+    let created = root.create(&["--lazy"]);
     assert_eq!(created.result()["state"], "lazy");
     assert_eq!(created.result()["materialized"], false);
     let layer = created.result()["layer"].as_str().unwrap().to_owned();
     let opened = root.run(&["layer", "open", "--layer", &layer]);
     assert_eq!(opened.result()["action"], "materialized");
-    assert_eq!(opened.result()["status"]["shape"], "full");
+    assert_eq!(opened.result()["status"]["shape"], root.whole_shape());
 }
 
 #[test]

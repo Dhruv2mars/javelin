@@ -90,6 +90,27 @@ fn bad_input_is_invalid_input() {
     }
 }
 
+/// vcs.md section 4, the filesystem support matrix: a volume that cannot clone holds sparse
+/// Layers only, and says how to get a full one.
+#[test]
+fn a_full_layer_needs_a_volume_that_clones() {
+    let root = Root::new(BASE);
+    for args in [&["layer", "create"][..], &["layer", "create", "--full"]] {
+        let run = root.run(args);
+        if root.clones() {
+            assert_eq!(run.result()["scope"], "full", "{args:?}");
+        } else {
+            assert_eq!(run.code(), "unsupported", "{args:?}: {}", run.json);
+            let error = &run.json["error"];
+            assert!(
+                error["message"].as_str().unwrap().contains("sparse"),
+                "{error}"
+            );
+            assert!(!error["next"].as_str().unwrap().is_empty(), "{error}");
+        }
+    }
+}
+
 #[test]
 fn an_unknown_layer_is_not_found() {
     let root = Root::new(BASE);
@@ -132,7 +153,7 @@ fn a_create_that_cannot_fit_is_budget_exceeded_and_names_what_to_close() {
     let machine = root.machine();
     let used = machine.budget().record().unwrap().used();
     machine.budget().set_total(used + 1).unwrap();
-    let run = root.run(&["layer", "create"]);
+    let run = root.create(&[]);
     assert_eq!(run.code(), "budget_exceeded", "{}", run.json);
     let detail = &run.json["error"]["detail"];
     assert!(detail["needed"].as_u64().unwrap() > detail["available"].as_u64().unwrap());
@@ -151,7 +172,7 @@ fn a_create_that_cannot_fit_is_budget_exceeded_and_names_what_to_close() {
 fn a_volume_at_its_reserve_is_disk_full() {
     let root = Root::new(BASE);
     Volume::set_reserve(root.machine().layout(), Some(u64::MAX)).unwrap();
-    let run = root.run(&["layer", "create"]);
+    let run = root.create(&[]);
     assert_eq!(run.code(), "disk_full");
     assert_eq!(run.json["error"]["next"], "javelin core trash drain");
 }

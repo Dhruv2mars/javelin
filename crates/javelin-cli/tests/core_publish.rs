@@ -447,7 +447,7 @@ fn an_unclean_start_is_recovered_by_the_next_command_and_reported() {
 
     let status = root.run(&["status", "--layer", &layer]);
     let status = status.result();
-    assert_eq!(status["layer"]["shape"], "full");
+    assert_eq!(status["layer"]["shape"], root.whole_shape());
     assert_eq!(status["layer"]["recovery"]["restored"], 1);
     assert_eq!(
         status["layer"]["recovery"]["next"],
