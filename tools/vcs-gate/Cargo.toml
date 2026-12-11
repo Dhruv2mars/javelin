@@ -1,0 +1,13 @@
+[package]
+name = "javelin-vcs-gate"
+version = "0.1.0"
+edition = "2024"
+description = "Runs the VCS proof-gate probes and checks their numbers against docs/architecture/vcs.md section 13"
+publish = false
+
+[[bin]]
+name = "vcs-gate"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0.154"

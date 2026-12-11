@@ -1434,6 +1434,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-vcs-gate"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
