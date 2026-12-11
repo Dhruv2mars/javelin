@@ -394,7 +394,7 @@ impl Shared {
             Some(_) => {
                 if let Some(parked) = self.queue.parked_why(ItemName::Layer(layer))? {
                     if item.sent {
-                        return self.freeze(&lock, layer);
+                        return self.freeze(&lock, layer, item);
                     }
                     let mut why = parked.clone();
                     why.detail = format!(
@@ -409,14 +409,12 @@ impl Shared {
                 return Ok(Prepared::Waiting);
             }
         }
-        self.freeze(&lock, layer)
+        self.freeze(&lock, layer, item)
     }
 
-    fn freeze(&self, lock: &FileLock, layer: LayerId) -> io::Result<Prepared> {
-        Ok(match self.queue.mark_sent(lock, layer)? {
-            Some((item, was_sent)) => Prepared::Send { item, was_sent },
-            None => Prepared::Gone,
-        })
+    fn freeze(&self, lock: &FileLock, layer: LayerId, item: PublishItem) -> io::Result<Prepared> {
+        let (item, was_sent) = self.queue.mark_sent(lock, layer, item)?;
+        Ok(Prepared::Send { item, was_sent })
     }
 
     /// Sends one frozen Publish from `prepare_publish`. A request already sent (by a killed
@@ -519,7 +517,8 @@ mod tests {
             changes: Vec::new(),
         };
         queue.queue_publish(&lock, &request).unwrap();
-        queue.mark_sent(&lock, layer).unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        queue.mark_sent(&lock, layer, read).unwrap();
         drop(lock);
         let device = DeviceId::generate().unwrap();
         let shared = Shared::new(queue, logs, device, 1 << 20);

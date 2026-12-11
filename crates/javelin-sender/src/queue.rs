@@ -268,18 +268,16 @@ impl QueueFolder {
     }
 
     /// Freezes a queued Publish before its first send: sets and flushes the "sent" mark. Under
-    /// the save lock, so every drainer sends the same frozen request. A sent mark already
-    /// visible may be one a killed drainer renamed into place before its folder flush, so it
-    /// is flushed here before anyone trusts it. Returns the item and whether it was already
-    /// sent before this call.
+    /// the save lock, so every drainer sends the same frozen request; `item` is the one the
+    /// caller read under that same lock. A sent mark already visible may be one a killed
+    /// drainer renamed into place before its folder flush, so it is flushed here before anyone
+    /// trusts it. Returns the item and whether it was already sent before this call.
     pub(crate) fn mark_sent(
         &self,
         _save_lock: &FileLock,
         layer: LayerId,
-    ) -> io::Result<Option<(PublishItem, bool)>> {
-        let Some(mut item) = self.read_publish(layer)? else {
-            return Ok(None);
-        };
+        mut item: PublishItem,
+    ) -> io::Result<(PublishItem, bool)> {
         let was_sent = item.sent;
         if was_sent {
             flush_dir(&self.queue)?;
@@ -291,7 +289,7 @@ impl QueueFolder {
             )?;
             item.sent = true;
         }
-        Ok(Some((item, was_sent)))
+        Ok((item, was_sent))
     }
 
     /// Removes a Publish once its outcome is known, only if the queue still holds the exact
@@ -737,7 +735,8 @@ mod tests {
         );
 
         // Sent: frozen; another request records nothing and says publish_in_flight.
-        let (frozen, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (frozen, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(!was_sent && frozen.sent);
         let refused = queue.queue_publish(&lock, &request(layer, 9)).unwrap_err();
         assert!(
@@ -745,7 +744,8 @@ mod tests {
         );
         assert_eq!(refused.code(), javelin_model::ErrorCode::PublishInFlight);
         assert_eq!(queue.read_publish(layer).unwrap().unwrap(), frozen);
-        let (again, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (again, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(was_sent);
         assert_eq!(again.request.bytes, frozen.request.bytes);
     }
@@ -834,7 +834,8 @@ mod tests {
         )
         .unwrap();
         probe::take_flushed();
-        let (item, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (item, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(was_sent && item.sent);
         assert!(probe::take_flushed().contains(&queue.queue_dir().to_path_buf()));
     }
