@@ -114,6 +114,10 @@ pub struct Why {
     pub conflicts: Vec<RepoPath>,
     #[serde(default)]
     pub tail: Option<Tail>,
+    /// A Publish parked because its Layer's log is parked: it carries the log's reason and
+    /// goes back to the queue folder when the log does.
+    #[serde(default)]
+    pub waits_on_log: bool,
 }
 
 impl Why {
@@ -124,7 +128,16 @@ impl Why {
             detail: detail.into(),
             conflicts: Vec::new(),
             tail: None,
+            waits_on_log: false,
         }
+    }
+
+    /// The reason for a Publish whose Layer's log is parked for `log`.
+    pub fn behind_parked_log(log: &Why) -> Self {
+        let mut why = log.clone();
+        why.detail = format!("waits on its Layer's log, which is parked: {}", log.detail);
+        why.waits_on_log = true;
+        why
     }
 }
 
@@ -255,7 +268,10 @@ impl QueueFolder {
             request.action = existing_request.action;
             replaced = true;
         }
-        self.create_queue_dir()?;
+        // The folder's own entry too, even if it exists: its creator may have died before
+        // flushing it, and this acknowledgement promises the Publish survives a power loss.
+        fs::create_dir_all(&self.queue)?;
+        flush_parent(&self.queue)?;
         write_atomic(&self.item(name), &encode(&request.freeze(), false), true)?;
         Ok(QueuedPublish {
             action: request.action,
@@ -268,18 +284,16 @@ impl QueueFolder {
     }
 
     /// Freezes a queued Publish before its first send: sets and flushes the "sent" mark. Under
-    /// the save lock, so every drainer sends the same frozen request. A sent mark already
-    /// visible may be one a killed drainer renamed into place before its folder flush, so it
-    /// is flushed here before anyone trusts it. Returns the item and whether it was already
-    /// sent before this call.
+    /// the save lock, so every drainer sends the same frozen request; `item` is the one the
+    /// caller read under that same lock. A sent mark already visible may be one a killed
+    /// drainer renamed into place before its folder flush, so it is flushed here before anyone
+    /// trusts it. Returns the item and whether it was already sent before this call.
     pub(crate) fn mark_sent(
         &self,
         _save_lock: &FileLock,
         layer: LayerId,
-    ) -> io::Result<Option<(PublishItem, bool)>> {
-        let Some(mut item) = self.read_publish(layer)? else {
-            return Ok(None);
-        };
+        mut item: PublishItem,
+    ) -> io::Result<(PublishItem, bool)> {
         let was_sent = item.sent;
         if was_sent {
             flush_dir(&self.queue)?;
@@ -291,7 +305,7 @@ impl QueueFolder {
             )?;
             item.sent = true;
         }
-        Ok(Some((item, was_sent)))
+        Ok((item, was_sent))
     }
 
     /// Removes a Publish once its outcome is known, only if the queue still holds the exact
@@ -440,12 +454,20 @@ impl QueueFolder {
 
     /// Signing in again: items parked for an expired sign-in or a missing route go back to
     /// the queue folder. Conflicts, refusals and diverged Layers stay. Returns the count.
-    /// Each under its Layer's save lock.
+    /// Each under its Layer's save lock, with its reason read again under that lock: the
+    /// listing is only a candidate list, since another sign-in or a drainer may have moved or
+    /// re-parked the item before the lock was taken.
     pub fn restore_unsendable(&self, logs: &dyn LayerLogs) -> io::Result<usize> {
+        let restorable =
+            |why: &Why| matches!(why.reason, ParkReason::Unauthorized | ParkReason::NoRoute);
         let mut restored = 0;
         for (name, why) in self.parked()? {
-            if matches!(why.reason, ParkReason::Unauthorized | ParkReason::NoRoute) {
-                let lock = FileLock::acquire(&logs.save_lock(name.layer()))?;
+            if !restorable(&why) {
+                continue;
+            }
+            let lock = FileLock::acquire(&logs.save_lock(name.layer()))?;
+            hook("restoring", &lock);
+            if self.parked_why(name)?.is_some_and(|why| restorable(&why)) {
                 self.unpark(&lock, name)?;
                 restored += 1;
             }
@@ -454,8 +476,23 @@ impl QueueFolder {
     }
 
     /// Moves one parked item back to the queue folder (after the agent or recovery settled
-    /// what parked it). Under the Layer's save lock.
+    /// what parked it). Under the Layer's save lock. A Layer's log brings back the Publish
+    /// that was parked waiting on it.
     pub fn unpark(&self, _save_lock: &FileLock, name: ItemName) -> io::Result<()> {
+        self.move_back(name)?;
+        if let ItemName::Layer(layer) = name {
+            let publish = ItemName::Publish(layer);
+            if self
+                .parked_why(publish)?
+                .is_some_and(|why| why.waits_on_log)
+            {
+                self.move_back(publish)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn move_back(&self, name: ItemName) -> io::Result<()> {
         self.create_queue_dir()?;
         match fs::rename(self.parked_path(name), self.item(name)) {
             Ok(()) => {}
@@ -535,6 +572,10 @@ fn create_durable_dir(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     fs::create_dir_all(dir)?;
+    flush_parent(dir)
+}
+
+fn flush_parent(dir: &Path) -> io::Result<()> {
     match dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         Some(parent) => flush_dir(parent),
         None => Ok(()),
@@ -737,7 +778,8 @@ mod tests {
         );
 
         // Sent: frozen; another request records nothing and says publish_in_flight.
-        let (frozen, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (frozen, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(!was_sent && frozen.sent);
         let refused = queue.queue_publish(&lock, &request(layer, 9)).unwrap_err();
         assert!(
@@ -745,7 +787,8 @@ mod tests {
         );
         assert_eq!(refused.code(), javelin_model::ErrorCode::PublishInFlight);
         assert_eq!(queue.read_publish(layer).unwrap().unwrap(), frozen);
-        let (again, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (again, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(was_sent);
         assert_eq!(again.request.bytes, frozen.request.bytes);
     }
@@ -807,6 +850,35 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_in_never_unparks_what_was_parked_again_for_another_reason() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let name = ItemName::Publish(layer);
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        queue.queue_publish(&lock, &request(layer, 1)).unwrap();
+        let expired = Why::new(ParkReason::Unauthorized, "unauthorized", "sign in");
+        queue.park(&lock, name, &expired).unwrap();
+        drop(lock);
+        // Before this sign-in gets the lock, another sign-in restored the Publish and a
+        // drainer parked it as conflicted.
+        let other = queue.clone();
+        probe::set_hook(move |_, held| {
+            other.unpark(held, name).unwrap();
+            let conflict = Why::new(ParkReason::Conflict, "conflict", "src/a.rs");
+            other.park(held, name, &conflict).unwrap();
+        });
+        let restored = queue.restore_unsendable(&logs).unwrap();
+        probe::set_hook(|_, _| {});
+        assert_eq!(restored, 0);
+        assert_eq!(
+            queue.parked_why(name).unwrap().unwrap().reason,
+            ParkReason::Conflict
+        );
+        assert!(!queue.contains(name));
+    }
+
+    #[test]
     fn the_queue_folder_is_durable_from_its_creation() {
         let (_dir, queue, logs) = setup();
         let layer = LayerId::generate().unwrap();
@@ -815,6 +887,25 @@ mod tests {
         probe::take_flushed();
         queue.ensure_layer_item(&lock, layer).unwrap();
         let parent = queue.queue_dir().parent().unwrap().to_path_buf();
+        assert!(probe::take_flushed().contains(&parent));
+    }
+
+    #[test]
+    fn a_queued_publish_flushes_the_queue_folders_entry_even_when_the_folder_exists() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        // A creator killed after mkdir, before it flushed the parent.
+        fs::create_dir_all(queue.queue_dir()).unwrap();
+        let parent = queue.queue_dir().parent().unwrap().to_path_buf();
+        probe::take_flushed();
+        // The checkpoint path stays flush-free on an existing folder.
+        queue.ensure_layer_item(&lock, layer).unwrap();
+        queue.request_send_now(&lock, layer, Position(1)).unwrap();
+        assert!(probe::take_flushed().is_empty());
+        // The durable Publish path flushes the folder's own entry before it acknowledges.
+        queue.queue_publish(&lock, &request(layer, 1)).unwrap();
         assert!(probe::take_flushed().contains(&parent));
     }
 
@@ -834,7 +925,8 @@ mod tests {
         )
         .unwrap();
         probe::take_flushed();
-        let (item, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        let read = queue.read_publish(layer).unwrap().unwrap();
+        let (item, was_sent) = queue.mark_sent(&lock, layer, read).unwrap();
         assert!(was_sent && item.sent);
         assert!(probe::take_flushed().contains(&queue.queue_dir().to_path_buf()));
     }
