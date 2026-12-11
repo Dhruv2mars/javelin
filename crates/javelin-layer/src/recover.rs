@@ -910,6 +910,29 @@ impl Runtime {
     }
 }
 
+/// Test hooks: what a restart leaves behind, without restarting.
+#[cfg(test)]
+pub(crate) mod restart {
+    use super::*;
+
+    /// The Layer was open in an earlier boot. With `booted_at`, this boot began then: a file
+    /// changed after it was changed after the restart.
+    pub(crate) fn pretend(paths: &LayerPaths, booted_at: Option<SystemTime>) {
+        fs::create_dir_all(paths.control_dir()).unwrap();
+        write_atomic(&paths.control_dir().join(OPEN), b"an-earlier-boot", true).unwrap();
+        if let Some(at) = booted_at {
+            let mut intent = Intent::start().unwrap();
+            intent.booted_at_ns = ns(at);
+            intent.write(paths).unwrap();
+        }
+    }
+
+    /// The machine's pass for this boot has not run.
+    pub(crate) fn forget_machine(machine: &Machine) {
+        let _ = fs::remove_file(machine.layout().machine_dir().join(MACHINE_MARK));
+    }
+}
+
 /// What the whole pass did.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct MachineRecovery {

@@ -58,4 +58,4 @@ pub use recover::{
 };
 pub use runtime::{Runtime, item_key, sender_paths, stash_key};
 pub use sink::LogSink;
-pub use status::{BudgetStatus, HeldPath, QueueStatus, Shape, Status, TrashStatus};
+pub use status::{BudgetStatus, HeldPath, QueueStatus, RecoveryStatus, Shape, Status, TrashStatus};

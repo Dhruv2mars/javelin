@@ -9,7 +9,7 @@ use javelin_sender::{ItemName, Why};
 use serde::Serialize;
 
 use crate::{
-    Result,
+    PublishStatus, Result, recover,
     runtime::{Runtime, capture_dirs, stash_key},
 };
 
@@ -88,6 +88,25 @@ pub struct Status {
     pub queue: QueueStatus,
     pub trash: TrashStatus,
     pub budget: BudgetStatus,
+    /// The Layer's outstanding Publish (queued, offline, sent, conflicted or refused) and its
+    /// last published version.
+    pub publish: PublishStatus,
+    pub recovery: RecoveryStatus,
+}
+
+/// Unclean-start recovery, as status shows it (vcs.md section 10).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct RecoveryStatus {
+    /// The machine restarted while the Layer was open; the next call recovers it first.
+    pub unclean: bool,
+    /// "recovering": the local log won at a restart with the node unreachable, and its suffix
+    /// is resent as a rebase when the node is back. Work continues meanwhile.
+    pub resend: bool,
+    /// "recovered from node: N paths, see javelin stash": records the node held beyond the
+    /// shared checkpoint that the local log won over, kept as data.
+    pub recovered_from_node: usize,
+    /// Paths the last recovery restored (each disk copy kept beside the Layer).
+    pub restored: usize,
 }
 
 impl Runtime {
@@ -108,7 +127,8 @@ impl Runtime {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
-        let interrupted = paths.intent.exists() || paths.scope_intent().exists();
+        let unclean = recover::unclean(&paths)?;
+        let interrupted = unclean || paths.intent.exists() || paths.scope_intent().exists();
         let shape = match record.state {
             _ if interrupted => Shape::Recovering,
             LayerState::Recovering => Shape::Recovering,
@@ -174,6 +194,17 @@ impl Runtime {
                 used: budget.used(),
                 available: budget.available(),
                 layer: layer_charge,
+            },
+            publish: self.publish_status(id)?,
+            recovery: RecoveryStatus {
+                unclean,
+                resend: recover::resend_marked(&paths),
+                recovered_from_node: recover::node_kept(&paths)?
+                    .values()
+                    .filter_map(|kept| kept.path.as_ref())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                restored: recover::last_recovery(&paths)?.map_or(0, |report| report.restored.len()),
             },
         })
     }

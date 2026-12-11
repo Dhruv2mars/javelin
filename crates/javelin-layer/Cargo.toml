@@ -28,4 +28,6 @@ kill-points = ["javelin-machine/kill-points"]
 [dev-dependencies]
 # The kill tests stop a hibernation or a scope change between the machine's own steps too.
 javelin-machine = { path = "../javelin-machine", features = ["kill-points"] }
+# The Publish kill tests stop the sender between its own steps too.
+javelin-sender = { path = "../javelin-sender", features = ["kill-points"] }
 tempfile = "3.27.0"

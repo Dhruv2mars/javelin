@@ -47,6 +47,16 @@ pub fn repo_name() -> RepoName {
 impl Fixture {
     /// A machine whose repo has base version 1 holding `files`.
     pub fn new(files: &[BaseFile]) -> Self {
+        Self::with_node(files, None)
+    }
+
+    /// The same, with the mock node's state in a folder every process shares, so a child
+    /// killed mid-call and the next command see one node.
+    pub fn shared_node(files: &[BaseFile]) -> Self {
+        Self::with_node(files, Some("node"))
+    }
+
+    fn with_node(files: &[BaseFile], folder: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("javelin");
         let machine = Machine::init(&root).unwrap();
@@ -66,13 +76,24 @@ impl Fixture {
             .bases()
             .build(1, &changes, &content, &mut trash)
             .unwrap();
+        let node = match folder {
+            Some(name) => MockNode::in_folder(dir.path().join(name)).unwrap(),
+            None => MockNode::in_memory(),
+        };
+        // The base built above is the World's version 1.
+        node.set_head(1).unwrap();
         Self {
             dir,
             root,
             machine,
             runtime,
-            node: Arc::new(MockNode::in_memory()),
+            node: Arc::new(node),
         }
+    }
+
+    /// Where a shared node keeps its state.
+    pub fn node_dir(&self) -> PathBuf {
+        self.dir.path().join("node")
     }
 
     /// A fresh runtime over the same machine, as a later process would open it.
@@ -106,13 +127,7 @@ impl Fixture {
     }
 
     pub fn parts(&self) -> Parts {
-        Parts {
-            paths: sender_paths(self.machine.layout()),
-            logs: Arc::new(MachineLogs::new(self.machine.layout().clone())),
-            nodes: Arc::new(OneNode::new("repo", self.node.clone())),
-            device: DeviceId::from_bytes([7; 16]),
-            clock: Arc::new(ManualClock::new()),
-        }
+        parts_with(&self.machine, self.node.clone())
     }
 
     /// `javelin sync`: everything queued now goes to the node.
@@ -122,6 +137,57 @@ impl Fixture {
 
     pub fn trash(&self) -> &TrashQueue {
         self.runtime.trash()
+    }
+}
+
+/// The sender's parts for a machine and a node, as every command builds them.
+pub fn parts_with(machine: &Machine, node: Arc<MockNode>) -> Parts {
+    Parts {
+        paths: sender_paths(machine.layout()),
+        logs: Arc::new(MachineLogs::new(machine.layout().clone())),
+        nodes: Arc::new(OneNode::new("repo", node)),
+        device: DeviceId::from_bytes([7; 16]),
+        clock: Arc::new(ManualClock::new()),
+    }
+}
+
+/// Copies a folder tree (a log, to stand for what a crash left of it).
+pub fn copy_tree(from: &Path, to: &Path) {
+    let _ = fs::remove_dir_all(to);
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Every Publish request the node received, decoded.
+pub fn received(node: &MockNode) -> Vec<javelin_sender::PublishRequest> {
+    node.received_publishes()
+        .unwrap()
+        .iter()
+        .map(|bytes| serde_json::from_slice(bytes).unwrap())
+        .collect()
+}
+
+/// The node never saw two different requests under one action ID.
+pub fn one_request_per_action(node: &MockNode) {
+    let mut seen: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for bytes in node.received_publishes().unwrap() {
+        let request: javelin_sender::PublishRequest = serde_json::from_slice(&bytes).unwrap();
+        let first = seen
+            .entry(request.action.to_string())
+            .or_insert(bytes.clone());
+        assert_eq!(
+            *first, bytes,
+            "two different requests under {}",
+            request.action
+        );
     }
 }
 
