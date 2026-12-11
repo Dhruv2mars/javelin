@@ -31,7 +31,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn at(root: &Path) -> Self {
-        for sub in ["layers", "stash", "locks", "intents"] {
+        for sub in ["layers", "stash", "locks", "intents", "staging"] {
             fs::create_dir_all(root.join(sub)).unwrap();
         }
         let paths = LayerPaths {
@@ -137,6 +137,104 @@ pub fn rebuild_from(
         }
         Ok(())
     }
+}
+
+/// The repository the scope scenarios widen and narrow.
+pub const SCOPE_REPO: [(&str, &str); 4] = [
+    ("web/a.ts", "a"),
+    ("api/x/m.rs", "m"),
+    ("api/x/n.rs", "n"),
+    ("api/y.rs", "y"),
+];
+
+/// Writes the tracked files under `prefix` into `into`, as widen's content step does.
+pub fn scope_content(prefix: &RepoPath, into: &Path) -> std::io::Result<()> {
+    for (path, text) in SCOPE_REPO {
+        if prefix.contains(&RepoPath::parse(path).unwrap()) {
+            write_tree(into, &[(path, text)]);
+        }
+    }
+    Ok(())
+}
+
+/// The staging folder and scope intent of the layout under `root`.
+pub fn scope_paths(root: &Path) -> (PathBuf, PathBuf) {
+    (root.join("staging/L"), root.join("intents/L.scope.json"))
+}
+
+pub fn scope_target<'a>(
+    layout: &'a Layout,
+    staging: &'a Path,
+    intent: &'a Path,
+) -> crate::scope::ScopeTarget<'a> {
+    crate::scope::ScopeTarget {
+        layer: layout.paths.layer,
+        folder: &layout.paths.folder,
+        staging,
+        intent,
+        stash: &layout.paths.stash,
+        save_lock: &layout.paths.save_lock,
+    }
+}
+
+/// The Layer record's scope, as the scope scenarios' commit step writes it.
+pub fn record_scope(root: &Path, scope: &crate::scope::Scope) -> std::io::Result<()> {
+    javelin_os::write_atomic(
+        &root.join("scope.json"),
+        &serde_json::to_vec(scope).unwrap(),
+        true,
+    )
+}
+
+/// The scope the scope scenarios recorded, or `otherwise` if none was.
+#[cfg(unix)]
+pub fn recorded_scope(root: &Path, otherwise: crate::scope::Scope) -> crate::scope::Scope {
+    match fs::read(root.join("scope.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+        Err(_) => otherwise,
+    }
+}
+
+/// A narrow check that blocks nothing and reports every tracked file of SCOPE_REPO.
+pub struct ScopeCheck;
+
+impl crate::scope::NarrowCheck for ScopeCheck {
+    fn blocked(&mut self, _prefixes: &[RepoPath]) -> std::io::Result<Vec<RepoPath>> {
+        Ok(Vec::new())
+    }
+    fn expected(&mut self, prefixes: &[RepoPath]) -> std::io::Result<BTreeMap<RepoPath, Expected>> {
+        Ok(SCOPE_REPO
+            .iter()
+            .map(|(path, text)| (RepoPath::parse(path).unwrap(), text))
+            .filter(|(path, _)| prefixes.iter().any(|prefix| prefix.contains(path)))
+            .map(|(path, text)| (path, Expected::of_bytes(text.as_bytes(), Mode::File)))
+            .collect())
+    }
+}
+
+/// The "update" scenario's changes: a, b and c from "old x" to "new x", and d added.
+pub fn update_changes() -> Vec<crate::trash::update::Change> {
+    use crate::trash::update::Change;
+    let e = |text: &str| Expected::of_bytes(text.as_bytes(), Mode::File);
+    let mut changes: Vec<Change> = ["a", "b", "c"]
+        .iter()
+        .map(|name| Change::Write {
+            path: RepoPath::parse(name).unwrap(),
+            old: Some(e(&format!("old {name}"))),
+            new: e(&format!("new {name}")),
+        })
+        .collect();
+    changes.push(Change::Write {
+        path: RepoPath::parse("d").unwrap(),
+        old: None,
+        new: e("new d"),
+    });
+    changes
+}
+
+/// Stages "new <path>" for a path, as the Update scenarios expect.
+pub fn stage_new(path: &RepoPath, to: &Path) -> std::io::Result<()> {
+    fs::write(to, format!("new {path}"))
 }
 
 /// The fixture the hibernation scenarios share: tracked files, ignored and local files, a cache
@@ -284,6 +382,62 @@ pub fn run_killed(scenario: &str, root: &Path, kill_at: &str) -> bool {
     false
 }
 
+/// A scenario child stopped at a pause point; it goes on when resumed.
+#[cfg(unix)]
+pub struct Paused {
+    child: Child,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl Paused {
+    /// Runs `scenario` against the layout under `root` until it reaches `pause_at`.
+    pub fn start(scenario: &str, root: &Path, pause_at: &str) -> Self {
+        let mut child = me()
+            .arg("testkit::scenario")
+            .env("JAVELIN_MACHINE_SCENARIO", scenario)
+            .env("JAVELIN_MACHINE_ROOT", root)
+            .env("JAVELIN_MACHINE_PAUSE_AT", pause_at)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while stdout.read_line(&mut line).unwrap() > 0 {
+            if line.contains("JAVELIN-PAUSED") {
+                return Self { child, stdout };
+            }
+            line.clear();
+        }
+        let status = child.wait().unwrap();
+        panic!("{scenario} ended ({status}) before {pause_at}");
+    }
+
+    /// Lets the child go on, and waits for it to finish successfully.
+    pub fn resume(mut self) {
+        use std::io::Write;
+        let mut stdin = self.child.stdin.take().unwrap();
+        stdin.write_all(b"\n").unwrap();
+        drop(stdin);
+        // The child's harness still prints; read it all so it never writes to a closed pipe.
+        std::io::copy(&mut self.stdout, &mut std::io::sink()).unwrap();
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut self.child.stderr.take().unwrap(), &mut stderr).unwrap();
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "{status}: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
 fn scenario() {
     let Ok(scenario) = std::env::var("JAVELIN_MACHINE_SCENARIO") else {
@@ -329,9 +483,81 @@ fn scenario() {
                         disposable: [RepoPath::parse(".next").unwrap()].into(),
                         stash: layout.paths.stash.clone(),
                         save_lock: layout.paths.save_lock.clone(),
+                        live_folder: None,
                     }),
                 })
                 .unwrap();
+        }
+        "trash-recover" => {
+            layout.trash.recover().unwrap();
+        }
+        "hibernate-saves" => {
+            let folder = layout.paths.folder.clone();
+            let mut reconciler = FakeReconciler {
+                tracked,
+                saved: 1,
+                during: Some(Box::new(move || {
+                    fs::write(folder.join("during.txt"), "written during the scan").unwrap()
+                })),
+            };
+            hibernate::hibernate(
+                &layout.paths,
+                &layout.trash,
+                &hibernate::Rules::default(),
+                &mut reconciler,
+                Uninspectable::OtherUsersIgnored,
+            )
+            .unwrap();
+        }
+        "widen" => {
+            let (staging, intent) = scope_paths(&root);
+            let target = scope_target(&layout, &staging, &intent);
+            crate::scope::widen(
+                &target,
+                &crate::scope::Scope::sparse([RepoPath::parse("web").unwrap()]),
+                &[RepoPath::parse("api").unwrap()],
+                &mut scope_content,
+                &mut |scope| record_scope(&root, scope),
+            )
+            .unwrap();
+        }
+        "narrow" => {
+            let (staging, intent) = scope_paths(&root);
+            let target = scope_target(&layout, &staging, &intent);
+            let current =
+                crate::scope::Scope::sparse(["web", "api"].map(|p| RepoPath::parse(p).unwrap()));
+            crate::scope::narrow(
+                &target,
+                &layout.trash,
+                &current,
+                &["api/x", "api", "web/a.ts"].map(|p| RepoPath::parse(p).unwrap()),
+                &|_| Vec::new(),
+                &mut ScopeCheck,
+                &mut |scope| record_scope(&root, scope),
+            )
+            .unwrap();
+        }
+        "update" => {
+            let target = crate::trash::update::Target {
+                trash: &layout.trash,
+                layer: layout.paths.layer,
+                folder: &layout.paths.folder,
+                stash: &layout.paths.stash,
+                save_lock: &layout.paths.save_lock,
+            };
+            let snapshot = crate::procs::Snapshot::take(Uninspectable::OtherUsersIgnored).unwrap();
+            crate::trash::update::apply(
+                &target,
+                crate::trash::ItemKind::Update,
+                &update_changes(),
+                &mut stage_new,
+                &snapshot,
+                &mut |skipped| {
+                    let paths: Vec<String> = skipped.iter().map(|s| s.path.to_string()).collect();
+                    fs::write(root.join("skips.txt"), paths.join("\n"))
+                },
+            )
+            .unwrap();
         }
         other => panic!("unknown scenario {other}"),
     }
