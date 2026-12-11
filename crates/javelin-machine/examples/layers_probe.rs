@@ -410,6 +410,18 @@ fn main() {
         println!("probe_during_creates {}", stats(&mut probe));
     }
     let t = Instant::now();
+    // A base copy's root is read-only (0555), which would leave the base behind on removal.
+    #[cfg(unix)]
+    for base in fs::read_dir(repo.layout().bases_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if base.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = fs::set_permissions(base.path(), fs::Permissions::from_mode(0o755));
+        }
+    }
     drop(scratch);
     println!("cleanup ms={}", ms(t.elapsed()));
 }
