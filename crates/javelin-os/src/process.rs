@@ -166,9 +166,57 @@ pub fn boot_id() -> io::Result<String> {
     }
 }
 
+/// When this boot began, on the wall clock as it reads now: the wall clock minus the time since
+/// boot, sleep included. Unclean-start recovery tells a file modified after the restart from one
+/// modified before it with this. Read again rather than stored, since setting the wall clock
+/// moves it.
+pub fn booted_at() -> io::Result<std::time::SystemTime> {
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let clock = libc::CLOCK_BOOTTIME;
+        // Apple's CLOCK_MONOTONIC keeps counting while the machine sleeps.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let clock = libc::CLOCK_MONOTONIC;
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec for the call.
+        if unsafe { libc::clock_gettime(clock, &raw mut now) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let up = std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32);
+        std::time::SystemTime::now()
+            .checked_sub(up)
+            .ok_or_else(|| io::Error::other("the time since boot is past the wall clock"))
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the boot time is not read on this platform",
+        ))
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_boot_began_in_the_past_and_after_this_process_did_not() {
+        let booted = booted_at().unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(booted < now);
+        // Two readings agree to well within a second.
+        let again = booted_at().unwrap();
+        let apart = again
+            .duration_since(booted)
+            .or_else(|e| Ok::<_, ()>(e.duration()))
+            .unwrap();
+        assert!(apart < std::time::Duration::from_secs(1), "{apart:?}");
+    }
 
     #[test]
     fn this_process_is_alive_and_keeps_one_start_time() {
