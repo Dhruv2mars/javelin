@@ -25,6 +25,10 @@ const HELP: &str = cli::HELP;
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // `javelin core`: the agent interface over the new engine, with its own output contract.
+    if args.first().is_some_and(|a| a == "core") {
+        return ExitCode::from(javelin_agent::main(args.into_iter().skip(1).collect()));
+    }
     let structured = args.iter().any(|a| a == "--json");
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         println!("{HELP}");
