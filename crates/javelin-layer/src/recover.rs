@@ -160,6 +160,9 @@ struct Intent {
     cut_at: Option<Position>,
     #[serde(default)]
     appended_from_node: u64,
+    /// The folder was checked and the report written.
+    #[serde(default)]
+    folder_done: bool,
 }
 
 impl Intent {
@@ -188,12 +191,13 @@ impl Intent {
             log_done: false,
             cut_at: None,
             appended_from_node: 0,
+            folder_done: false,
         })
     }
 }
 
 /// How one path's disk copy was settled (the section's table).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Case {
     /// It equalled an earlier logged content: the latest was restored. This can undo a
@@ -632,24 +636,39 @@ impl Runtime {
     /// restart are saved, and the Layer is marked open in this boot. Returns the report.
     pub(crate) fn finish_unclean(&self, ctx: &Ctx) -> Result<Option<LayerRecovery>> {
         let paths = &ctx.paths;
-        let Some(intent) = Intent::read(paths)? else {
-            return Ok(None);
-        };
-        let mut report = LayerRecovery {
-            layer: Some(paths.layer),
-            cut_at: intent.cut_at,
-            appended_from_node: intent.appended_from_node,
-            resend: resend_marked(paths),
-            ..LayerRecovery::default()
-        };
         let live = ctx.record.state == LayerState::Live
             && paths.folder.is_dir()
             && !paths.folder.join(hibernate::MARKER).exists();
+        // The check, its report and the intent's "folder done" mark all happen under the save
+        // lock, so a second process racing this one finds the work done and reuses the report
+        // rather than checking again and reporting nothing.
+        let lock = SaveLock::acquire(&paths.control_dir())?;
+        let Some(mut intent) = Intent::read(paths)? else {
+            return Ok(None);
+        };
+        let report = if intent.folder_done {
+            last_recovery(paths)?.unwrap_or_default()
+        } else {
+            let mut report = LayerRecovery {
+                layer: Some(paths.layer),
+                cut_at: intent.cut_at,
+                appended_from_node: intent.appended_from_node,
+                resend: resend_marked(paths),
+                ..LayerRecovery::default()
+            };
+            if live {
+                self.check_folder(ctx, &lock, &intent, &mut report)?;
+            }
+            let bytes = serde_json::to_vec_pretty(&report).map_err(io::Error::other)?;
+            write_atomic(&paths.control_dir().join(REPORT), &bytes, true)?;
+            intent.folder_done = true;
+            intent.write(paths)?;
+            report
+        };
+        drop(lock);
+        kill::point("recover:checked");
         if live {
-            let lock = SaveLock::acquire(&paths.control_dir())?;
-            self.check_folder(ctx, &lock, &intent, &mut report)?;
-            drop(lock);
-            kill::point("recover:checked");
+            // Saved again after a kill here: capture finds nothing new and saves nothing.
             if !report.kept.is_empty() {
                 let files: Vec<PathBuf> = report
                     .kept
@@ -660,8 +679,6 @@ impl Runtime {
             }
             mark_open(paths)?;
         }
-        let bytes = serde_json::to_vec_pretty(&report).map_err(io::Error::other)?;
-        write_atomic(&paths.control_dir().join(REPORT), &bytes, true)?;
         remove_if_present(&Intent::path(paths))?;
         flush_dir(&paths.control_dir())?;
         Ok(Some(report))

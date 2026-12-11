@@ -6,4 +6,5 @@ mod kills;
 mod many;
 mod publish;
 mod rebuild;
+mod recovery;
 mod support;
