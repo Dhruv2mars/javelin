@@ -348,8 +348,10 @@ fn a_file_rewritten_during_its_save_is_never_saved_torn() {
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
     });
-    // Once the writer is done the file is still; this save always happens.
-    fx.hook(&["hot.bin"]);
+    // Once the writer is done the file is still, and the scan Publish runs saves it on every
+    // volume (where reads rely on timestamps, after waiting out the read window).
+    let report = fx.scan();
+    assert_eq!(report.unread(), []);
     assert!(!fx.sink.records.is_empty());
     for (_, _, recorded) in &fx.sink.records {
         let Recorded::Write { content, .. } = recorded else {

@@ -12,6 +12,7 @@ use javelin_sender::Interactive;
 
 use super::{
     hibernation::{base_files, idle_layer, later},
+    outside::{assert_consistent, outside_fixture},
     support::*,
 };
 use crate::{Hibernation, Narrowed, Reopen, Runtime};
@@ -92,7 +93,7 @@ fn complete(runtime: &Runtime, id: &LayerId) -> Position {
 fn a_save_killed_at_any_step_is_recovered_by_the_next_call() {
     for point in ["save:queued", "save:appended", "save:hooked"] {
         let fx = Fixture::new(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         fx.write(&id, "saved.txt", b"must survive");
         kill_at(&fx, &id, "save", point, false);
         let runtime = fx.reopened();
@@ -130,7 +131,7 @@ fn a_checkpoint_killed_at_any_step_is_finished_by_the_next() {
         "checkpoint:returned",
     ] {
         let fx = Fixture::new(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         let at = fx.write(&id, "a.txt", b"edited");
         fx.runtime.hook(&id, &[at]).unwrap();
         fx.write(&id, "unhooked.txt", b"found by the scan");
@@ -188,7 +189,7 @@ fn assert_recovered(
         );
     }
     let status = runtime.status(id).unwrap();
-    assert_eq!(status.shape, crate::Shape::Full, "{point}");
+    assert_eq!(status.shape, fx.whole_shape(), "{point}");
     assert!(status.budget.used <= status.budget.total);
 }
 
@@ -324,5 +325,57 @@ fn a_narrow_killed_at_any_step_is_finished_or_undone_by_the_next() {
         runtime.drain_trash().unwrap();
         // The narrowed-away save is still in the log: nothing saved is lost.
         assert_eq!(saved(&fx, &id), log_before, "{point}");
+    }
+}
+
+/// A write outside a sparse Layer's scope, killed anywhere between its save and the scope
+/// change, by the hook or by the checkpoint's scan: the next call saves it and widens the
+/// scope (with its charge and marker), so its later delete is recorded.
+#[test]
+fn a_write_outside_the_scope_killed_at_any_step_is_saved_and_widened_by_the_next() {
+    let points = [
+        ("save:queued", false),
+        ("widen:merged", true),
+        ("widen:committed", true),
+        ("save:widened", false),
+        ("save:appended", false),
+        ("save:hooked", false),
+    ];
+    for role in ["save", "checkpoint"] {
+        for (point, machine) in points {
+            if role == "checkpoint" && point == "save:hooked" {
+                continue;
+            }
+            let (fx, id) = outside_fixture();
+            fx.write(&id, "saved.txt", b"outside the scope");
+            kill_at(&fx, &id, role, point, machine);
+            let runtime = fx.reopened();
+            complete(&runtime, &id);
+            assert_eq!(
+                saved_bytes(&fx, &id, "saved.txt"),
+                b"outside the scope",
+                "{role} at {point}"
+            );
+            let record = runtime.repo().layer(&id).unwrap();
+            assert!(
+                record.scope.in_scope(&p("saved.txt")),
+                "{role} at {point}: {:?}",
+                record.scope
+            );
+            assert!(
+                !runtime.paths(&id).scope_intent().exists(),
+                "{role} at {point}"
+            );
+            assert_consistent(&fx, &id);
+            fs::remove_file(fx.folder(&id).join("saved.txt")).unwrap();
+            complete(&runtime, &id);
+            assert!(
+                matches!(
+                    saved(&fx, &id).get("saved.txt"),
+                    Some(PathState::Deleted { .. })
+                ),
+                "{role} at {point}"
+            );
+        }
     }
 }

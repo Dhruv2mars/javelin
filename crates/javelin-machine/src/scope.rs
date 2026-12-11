@@ -525,6 +525,12 @@ pub trait NarrowCheck {
     fn blocked(&mut self, prefixes: &[RepoPath]) -> io::Result<Vec<RepoPath>>;
     /// Every tracked file under `prefixes` whose bytes the log or base holds, with its content.
     fn expected(&mut self, prefixes: &[RepoPath]) -> io::Result<BTreeMap<RepoPath, Expected>>;
+    /// The scope recorded once [`NarrowCheck::blocked`] has run: its reconcile saves what
+    /// changed, and a save outside the scope widens it, so the narrow starts from this rather
+    /// than from `before`, the scope it was called with.
+    fn recorded(&mut self, before: &Scope) -> io::Result<Scope> {
+        Ok(before.clone())
+    }
 }
 
 #[derive(Debug)]
@@ -582,6 +588,7 @@ pub fn narrow_held(
     if !blocked.is_empty() {
         return Err(NarrowError::Refused(blocked));
     }
+    let current = &check.recorded(current)?;
     let files = check.expected(&remove)?;
     let to = current.narrowed(&remove, children);
     let layer = Dir::open(target.folder)?;

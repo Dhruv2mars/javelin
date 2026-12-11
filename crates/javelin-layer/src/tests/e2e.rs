@@ -22,13 +22,19 @@ fn frames_on_node(fx: &Fixture, id: LayerId) -> Vec<Vec<u8>> {
 #[test]
 fn a_layer_saves_checkpoints_and_reaches_the_node_in_order() {
     let fx = Fixture::new(&[text("a.txt", "a\n"), text("src/lib.rs", "fn main() {}\n")]);
-    let created = fx.runtime.create(CreateOptions::default()).unwrap();
+    let created = fx
+        .runtime
+        .create(CreateOptions {
+            scope: fx.whole(),
+            ..CreateOptions::default()
+        })
+        .unwrap();
     // Create returns before the clone.
     assert_eq!(created.record.state, LayerState::Materializing);
     assert!(!fx.folder(&created.id).exists());
     let id = created.id;
     fx.runtime.materialize(&id).unwrap();
-    assert_eq!(fx.runtime.status(&id).unwrap().shape, Shape::Full);
+    assert_eq!(fx.runtime.status(&id).unwrap().shape, fx.whole_shape());
 
     let a = fx.write(&id, "a.txt", b"a, edited\n");
     let b = fx.write(&id, "notes/b.txt", b"new\n");
@@ -99,7 +105,7 @@ fn a_layer_saves_checkpoints_and_reaches_the_node_in_order() {
 #[test]
 fn a_large_file_goes_in_as_chunks_the_sender_carries_beside_the_records() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     let big = noise(9 << 20, 3);
     let at = fx.write(&id, "data/big.bin", &big);
     fx.runtime.hook(&id, &[at]).unwrap();

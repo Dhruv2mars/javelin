@@ -11,7 +11,8 @@ use std::{
 };
 
 use javelin_machine::{
-    Change, CreateOptions, Machine, MemoryContent, RepoName, Scope, trash::Trash as TrashQueue,
+    Change, CreateOptions, Machine, MemoryContent, RepoName, Scope, Tier,
+    trash::Trash as TrashQueue,
 };
 use javelin_model::{DeviceId, LayerId, Mode, RepoPath};
 use javelin_sender::{
@@ -32,7 +33,19 @@ pub fn text(path: &'static str, body: &str) -> BaseFile {
     (path, body.as_bytes().to_vec(), Mode::File)
 }
 
+/// A Layer holding everything under the top-level names `tops`: full where the volume clones.
+/// Where it can't (ext4, HFS+), a full Layer is refused by design, so there it is the sparse
+/// scope that names them all.
+pub fn whole_scope(machine: &Machine, tops: &[&str]) -> Scope {
+    match machine.volume().tier() {
+        Tier::Clone => Scope::full(),
+        Tier::SparseOnly => Scope::sparse(tops.iter().map(|top| p(top))),
+    }
+}
+
 pub struct Fixture {
+    /// The top-level names of the base.
+    pub tops: Vec<&'static str>,
     pub dir: tempfile::TempDir,
     pub root: PathBuf,
     pub machine: Machine,
@@ -67,6 +80,10 @@ impl Fixture {
             .build(1, &changes, &content, &mut trash)
             .unwrap();
         Self {
+            tops: files
+                .iter()
+                .map(|(path, _, _)| path.split('/').next().unwrap_or(path))
+                .collect(),
             dir,
             root,
             machine,
@@ -78,6 +95,19 @@ impl Fixture {
     /// A fresh runtime over the same machine, as a later process would open it.
     pub fn reopened(&self) -> Runtime {
         Runtime::new(&Machine::open(&self.root).unwrap(), &repo_name()).unwrap()
+    }
+
+    /// The whole base as one Layer, in the shape this volume allows (see [`whole_scope`]).
+    pub fn whole(&self) -> Scope {
+        whole_scope(&self.machine, &self.tops)
+    }
+
+    /// The shape status reports for [`Fixture::whole`] once it is on disk.
+    pub fn whole_shape(&self) -> crate::Shape {
+        match self.machine.volume().tier() {
+            Tier::Clone => crate::Shape::Full,
+            Tier::SparseOnly => crate::Shape::Sparse { not_on_disk: 0 },
+        }
     }
 
     pub fn layer(&self, scope: Scope) -> LayerId {
