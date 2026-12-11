@@ -11,7 +11,7 @@ use std::{
 
 use javelin_capture::Checkpoint;
 use javelin_log::{ContentRead, LogReader, PathState};
-use javelin_machine::{CreateOptions, Machine, Scope};
+use javelin_machine::{CreateOptions, Machine};
 use javelin_model::{LayerId, Position};
 use javelin_sender::{RunEnd, Settings, SystemClock, run_sender};
 
@@ -30,10 +30,11 @@ fn child_entry() {
     assert_eq!(role, "one-layer");
     let var = |name: &str| env::var(name).unwrap();
     let n = var("N");
-    let runtime = Runtime::new(&Machine::open(var("ROOT")).unwrap(), &repo_name()).unwrap();
+    let machine = Machine::open(var("ROOT")).unwrap();
+    let runtime = Runtime::new(&machine, &repo_name()).unwrap();
     let created = runtime
         .create(CreateOptions {
-            scope: Scope::full(),
+            scope: whole_scope(&machine, &["README.md", "own"]),
             ..CreateOptions::default()
         })
         .unwrap();
