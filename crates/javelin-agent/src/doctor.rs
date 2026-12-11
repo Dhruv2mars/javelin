@@ -74,6 +74,7 @@ pub fn doctor(args: &Args, env: &Env) -> Outcome {
     volume_checks(&machine, &mut checks);
     budget_checks(&machine, &mut checks);
     lock_checks(&machine, &mut checks);
+    recovery_checks(&machine, &mut checks);
     trash_checks(&machine, &mut checks);
     process_checks(&mut checks);
     store_checks(&machine, &mut checks);
@@ -454,6 +455,58 @@ fn lock_checks(machine: &Machine, checks: &mut Vec<Check>) {
         c = c.fix(fix);
     }
     checks.push(c.detail(json!({"intents": intents})));
+}
+
+/// Layers needing unclean-start recovery (vcs.md section 10). Doctor itself never recovers, so
+/// it sees them before any other command settles them: a Layer open in an earlier boot (or
+/// whose recovery was interrupted) needs the pass, which any other command runs first; a
+/// Layer whose local log won at a restart with the node unreachable waits for its
+/// offline-suffix resend, which the next drain with the node sends.
+fn recovery_checks(machine: &Machine, checks: &mut Vec<Check>) {
+    let mut unclean = Vec::new();
+    let mut resend = Vec::new();
+    for name in repos(machine.layout()) {
+        let Ok(runtime) = javelin_layer::Runtime::new(machine, &name) else {
+            continue;
+        };
+        for record in runtime.repo().layers().unwrap_or_default() {
+            let Ok(status) = runtime.recovery_status(&record.id) else {
+                continue;
+            };
+            let entry = json!({"repo": name.as_str(), "layer": record.id});
+            if status.unclean {
+                unclean.push(entry);
+            } else if status.resend {
+                resend.push(entry);
+            }
+        }
+    }
+    let this_boot = javelin_layer::recovered_this_boot(machine);
+    let detail = json!({"recovered_this_boot": this_boot, "unclean": unclean, "resend": resend});
+    let c = if !unclean.is_empty() {
+        check(
+            "recovery.layers",
+            "warn",
+            format!(
+                "{} Layers were open when the machine last stopped and need recovery",
+                unclean.len()
+            ),
+        )
+        .fix("javelin core layer list")
+    } else if !resend.is_empty() {
+        check(
+            "recovery.layers",
+            "warn",
+            format!(
+                "{} Layers recovered offline wait to resend their log to the node",
+                resend.len()
+            ),
+        )
+        .fix("javelin core sync")
+    } else {
+        check("recovery.layers", "ok", "no Layer needs recovery")
+    };
+    checks.push(c.detail(detail));
 }
 
 fn trash_checks(machine: &Machine, checks: &mut Vec<Check>) {

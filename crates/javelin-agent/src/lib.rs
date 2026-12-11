@@ -4,8 +4,8 @@
 //! else in this crate prints.
 //!
 //! The command names are the spec's, one level down under `core` until the old command
-//! line is removed. Commands whose engine is another area's (Publish, Update, the node) answer
-//! `not_built` with a stable code. Fields section 11 leaves undefined are in
+//! line is removed. Commands whose engine is another area's (Update, Stack, the node's reads)
+//! answer `not_built` with a stable code. Fields section 11 leaves undefined are in
 //! docs/architecture/agent-cli.md.
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
@@ -18,6 +18,9 @@ mod hook_input;
 mod hooks;
 mod layer;
 mod machine;
+mod node;
+mod publish;
+mod recovery;
 
 use std::{
     collections::BTreeMap,
@@ -26,6 +29,13 @@ use std::{
 };
 
 pub use context::{Env, layer_of};
+
+/// What every command but `version`, `help`, `setup`, `status` and `doctor` runs before it
+/// touches the machine: unclean-start recovery, offline (no node). Public for the cost probe
+/// (`examples/recovery_gate.rs`); commands reach it through opening the machine.
+pub fn recovery_gate(machine: &javelin_machine::Machine) -> Result<(), Failure> {
+    context::recover_first(machine, None)
+}
 pub use contract::{Failure, Outcome, Rendered, Reply};
 use serde_json::json;
 
@@ -59,7 +69,11 @@ const COMMANDS: &[(&str, &str, bool)] = &[
         "rebuild a Layer's folder from base and log",
         true,
     ),
-    ("layer close", "close a Layer", false),
+    (
+        "layer close",
+        "the clean close at session end: checkpoint, then nothing to recover after a restart",
+        true,
+    ),
     ("layer update", "update a Layer to a newer version", false),
     ("widen", "add paths to a sparse Layer", true),
     ("narrow", "take paths out of a Layer's folder", true),
@@ -83,7 +97,17 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("trash drain", "empty the trash queue now", true),
     (
         "sync",
-        "send queued logs to the node (--node mock:<folder>)",
+        "send queued logs and Publishes to the node (--node mock:<folder>)",
+        true,
+    ),
+    (
+        "recovery",
+        "the last unclean-start recovery: restored, kept, recovered from the node",
+        true,
+    ),
+    (
+        "sender",
+        "the machine's on-demand sender (other commands start it)",
         true,
     ),
     (
@@ -95,7 +119,11 @@ const COMMANDS: &[(&str, &str, bool)] = &[
     ("doctor", "check this machine", true),
     ("version", "this binary's version", true),
     ("help", "these commands", true),
-    ("publish", "publish the Layer", false),
+    (
+        "publish",
+        "publish the Layer (--dry-run, --queue, --force-open, --dismiss, --wait <s>)",
+        true,
+    ),
     ("ls", "read the repo's folders", false),
     ("show", "read a file", false),
     ("search", "search the repo", false),
@@ -112,11 +140,7 @@ const COMMANDS: &[(&str, &str, bool)] = &[
 /// Why each unbuilt command isn't served, for its `not_built` error.
 fn not_built_why(name: &str) -> &'static str {
     match name {
-        "publish" => "Publish is area 6's (section 9)",
         "layer update" | "stack" => "Update and Stack need the node's versions (sections 9 and 11)",
-        "layer close" => {
-            "close's recovery destination and trash wait (section 4) are not in the runtime yet"
-        }
         "ls" | "show" | "search" => "reading the whole repo needs the node (section 3)",
         "env" | "changed" | "hash" => "the build-tool inputs (section 6) are not built",
         "deps" | "rebuild" => "dependency trees (section 5) are not built",
@@ -151,6 +175,13 @@ fn dispatch(args: &mut Args, env: &Env) -> (String, Outcome) {
     } else {
         first.clone()
     };
+    // Unclean-start recovery runs before anything else touches the machine (section 10),
+    // except where it must not: `status` reads and never waits, `doctor` must see what
+    // recovery would settle, and `version`, `help` and `setup` touch no Layer.
+    args.recover = !matches!(
+        name.as_str(),
+        "version" | "help" | "setup" | "status" | "doctor"
+    );
     let outcome = match name.as_str() {
         "setup" => machine::setup(args, env),
         "layer create" => layer::create(args, env),
@@ -159,6 +190,10 @@ fn dispatch(args: &mut Args, env: &Env) -> (String, Outcome) {
         "layer open" => layer::open_layer(args, env),
         "layer hibernate" => layer::hibernate(args, env),
         "layer rebuild" => layer::rebuild(args, env),
+        "layer close" => layer::close(args, env),
+        "publish" => publish::publish(args, env),
+        "recovery" => recovery::recovery(args, env),
+        "sender" => machine::sender(args, env),
         "widen" => layer::widen(args, env),
         "narrow" => layer::narrow(args, env),
         "checkpoint" => layer::checkpoint(args, env),

@@ -9,12 +9,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use javelin_layer::Runtime;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use javelin_layer::{Runtime, recover_machine, recovered_this_boot};
 use javelin_machine::{LayerState, Machine, RepoName, VOLUME_MARKER};
 use javelin_model::{ErrorCode, LayerId};
 use serde_json::{Value, json};
 
-use crate::{args::Args, contract::Failure};
+use crate::{
+    args::Args,
+    contract::Failure,
+    node::{self, NodeSpec},
+};
 
 /// What a command may read from the process: environment variables, the current folder,
 /// the program's own path and stdin. Tests run the real binary, so this is only a seam.
@@ -115,6 +121,10 @@ pub struct Place {
     pub root: PathBuf,
     /// The Layer the current folder (or a hook's payload) is in.
     pub found: Option<Found>,
+    /// The node (`--node`, `JAVELIN_NODE`), when one the core can reach is named.
+    pub node: Option<NodeSpec>,
+    /// Opening the machine runs unclean-start recovery first ([`Args::recover`]).
+    recover: bool,
 }
 
 impl Place {
@@ -136,18 +146,31 @@ impl Place {
         };
         // A Layer found under another root is not this command's.
         let found = found.filter(|found| same(&found.root, &root));
-        Ok(Self { root, found })
+        // A node the core can't reach (any but the mock one) is the command's to refuse;
+        // recovery then runs as offline.
+        let node = node::spec(args, env, "").ok().flatten();
+        Ok(Self {
+            root,
+            found,
+            node,
+            recover: args.recover,
+        })
     }
 
+    /// The machine, after unclean-start recovery when the command runs it.
     pub fn machine(&self) -> Result<Machine, Failure> {
-        Machine::open(&self.root).map_err(|error| {
+        let machine = Machine::open(&self.root).map_err(|error| {
             let missing = matches!(error, javelin_machine::Error::VolumeMissing { .. });
             let mut failure = fail(Fault::from(error), None);
             if missing {
                 failure.next = format!("javelin core setup --root {}", self.root.display());
             }
             failure
-        })
+        })?;
+        if self.recover {
+            recover_first(&machine, self.node.as_ref())?;
+        }
+        Ok(machine)
     }
 
     /// The repo: `--repo`, `JAVELIN_REPO`, the current Layer's, or the only repo on the root.
@@ -202,6 +225,31 @@ impl Place {
     }
 }
 
+/// Unclean-start recovery before the command (vcs.md section 10): the machine's whole pass,
+/// with the node when one is named (a tail it holds beyond a local log, frozen Publishes
+/// resolved by action ID), else with the local log as the truth. Once per process, and once
+/// this boot is recovered it costs one small file read: no lock, no Layer touched. A Layer the
+/// pass could not recover is left for its own commands, which recover it on entry and report
+/// the error there.
+pub fn recover_first(machine: &Machine, node: Option<&NodeSpec>) -> Result<(), Failure> {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) || recovered_this_boot(machine) {
+        DONE.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    let parts = node
+        .map(|node| node::parts(machine.layout(), node))
+        .transpose()?;
+    recover_machine(
+        machine,
+        parts.as_ref(),
+        &javelin_sender::Settings::default(),
+    )
+    .map_err(|e| fail(e.into(), None))?;
+    DONE.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 fn same(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -230,6 +278,26 @@ impl From<javelin_layer::Error> for Fault {
     fn from(error: javelin_layer::Error) -> Self {
         match error {
             javelin_layer::Error::Machine(error) => error.into(),
+            // A Publish the client's checks refused: the paths it names are the detail.
+            javelin_layer::Error::Blocked {
+                code,
+                detail,
+                paths,
+            } => Self {
+                code,
+                message: detail,
+                detail: Some(json!({"paths": paths})),
+            },
+            javelin_layer::Error::Sender(javelin_sender::Error::PublishInFlight {
+                action,
+                sent,
+            }) => Self {
+                code: ErrorCode::PublishInFlight,
+                message: format!(
+                    "Publish {action} from this Layer is sent and unresolved; ask again once it resolves"
+                ),
+                detail: Some(json!({"action": action, "sent": sent})),
+            },
             other => Self {
                 code: other.code(),
                 message: other.to_string(),
@@ -309,11 +377,11 @@ pub fn next_for(code: ErrorCode, layer: Option<&LayerId>, detail: Option<&Value>
         ErrorCode::NotFound => "javelin core layer list".into(),
         ErrorCode::Corrupt if layer.is_some() => on("layer rebuild"),
         ErrorCode::Busy => on("status"),
-        ErrorCode::LayerDiverged
-        | ErrorCode::SiblingTurnOpen
-        | ErrorCode::PublishInFlight
-        | ErrorCode::UpdateIncomplete
-        | ErrorCode::Conflict => on("status"),
+        ErrorCode::SiblingTurnOpen => on("publish --force-open"),
+        ErrorCode::Conflict => on("publish --dismiss"),
+        ErrorCode::LayerDiverged | ErrorCode::PublishInFlight | ErrorCode::UpdateIncomplete => {
+            on("status")
+        }
         ErrorCode::Corrupt | ErrorCode::Io | ErrorCode::Unsupported => "javelin core doctor".into(),
         ErrorCode::InvalidInput
         | ErrorCode::DepsShared

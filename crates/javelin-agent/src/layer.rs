@@ -7,13 +7,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use javelin_capture::{Checkpoint, Report, checkpoint::detach, hook::Hook};
-use javelin_layer::{Hibernation, Narrowed, Reopen, Runtime, Shape, Status};
+use javelin_capture::{Checkpoint, Report, checkpoint::detach, hook::Hook, turn};
+use javelin_layer::{Hibernation, Narrowed, Outstanding, Reopen, Runtime, Shape, Status};
 use javelin_machine::{
     CreateOptions, LayerRecord, LayerState, Scope,
     hibernate::{Abort, Ineligible},
 };
 use javelin_model::{ErrorCode, LayerId, RepoPath};
+use javelin_sender::ParkReason;
 use serde_json::{Value, json};
 
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
     context::{Env, Fault, Place, fail, layer_state, state_name},
     contract::{Failure, Outcome, Reply},
     hook_input::Payload,
+    node,
 };
 
 /// One repo's runtime, opened for a command.
@@ -40,8 +42,25 @@ pub fn open(args: &Args, env: &Env, hint: Option<&std::path::Path>) -> Result<Op
             "javelin core status",
         ));
     }
-    let runtime = Runtime::new(&machine, &repo).map_err(|e| fail(e.into(), None))?;
+    let mut runtime = Runtime::new(&machine, &repo).map_err(|e| fail(e.into(), None))?;
+    // With a node named, a Layer that recovers on entry asks it for its log's tail.
+    if let Some(node) = &place.node {
+        let parts = node::parts(machine.layout(), node)?;
+        runtime = runtime.with_nodes(parts.nodes, parts.device);
+    }
     Ok(Opened { place, runtime })
+}
+
+impl Opened {
+    /// Starts the sender if the queue has items and a node is known (see
+    /// [`node::start_sender`]).
+    pub fn start_sender(&self, env: &Env) {
+        node::start_sender(
+            env,
+            self.runtime.machine().layout(),
+            self.place.node.as_ref(),
+        );
+    }
 }
 
 /// A Layer command's target.
@@ -89,7 +108,7 @@ pub fn target(args: &Args, env: &Env, hint: Option<&std::path::Path>) -> Result<
 /// Brings a Layer to live before a command that needs its folder: a lazy or half-made Layer
 /// is materialized (its first use), and a hibernated one is reopened when the command runs
 /// inside its stub (section 4, "Reopen"). Returns what it did.
-fn ready(target: &Target) -> Result<Option<&'static str>, Failure> {
+pub(crate) fn ready(target: &Target) -> Result<Option<&'static str>, Failure> {
     let record = target.record()?;
     match record.state {
         LayerState::Lazy | LayerState::Materializing => {
@@ -160,6 +179,35 @@ pub fn status_json(status: &Status, runtime: &Runtime) -> Value {
             "available": status.budget.available,
             "layer": status.budget.layer,
         },
+        "publish": serde_json::to_value(&status.publish).unwrap_or(Value::Null),
+        "recovery": {
+            "unclean": status.recovery.unclean,
+            "resend": status.recovery.resend,
+            "restored": status.recovery.restored,
+            "recovered_from_node": status.recovery.recovered_from_node,
+            "next": (status.recovery.restored > 0 || status.recovery.recovered_from_node > 0)
+                .then(|| format!("javelin core recovery --layer {}", status.layer)),
+        },
+    })
+}
+
+/// One line on the Layer's outstanding Publish, for status text and session context.
+pub fn outstanding_text(status: &Status) -> Option<String> {
+    Some(match status.publish.outstanding.as_ref()? {
+        Outstanding::Queued { offline: true, .. } => "publish queued, offline".to_owned(),
+        Outstanding::Queued { .. } => "publish queued".to_owned(),
+        Outstanding::Sent { .. } => "publish sent, unresolved".to_owned(),
+        Outstanding::Parked {
+            reason: ParkReason::Conflict,
+            conflicts,
+            ..
+        } => format!(
+            "the last Publish conflicted on {} paths: nothing else from this Layer is published until it is dismissed (javelin core publish --dismiss)",
+            conflicts.len()
+        ),
+        Outstanding::Parked { code, detail, .. } => {
+            format!("the last Publish was not accepted ({code}: {detail})")
+        }
     })
 }
 
@@ -177,6 +225,15 @@ fn status_text(status: &Status) -> String {
         status.uploaded.0,
         if status.unsaved { ", unsaved work" } else { "" },
     );
+    if let Some(line) = outstanding_text(status) {
+        text += &format!("\n{line}");
+    }
+    if status.recovery.restored > 0 {
+        text += &format!(
+            "\nrecovery restored {} paths: javelin core recovery",
+            status.recovery.restored
+        );
+    }
     if !status.holds.is_empty() {
         text += &format!("\n{} held:", status.holds.len());
         for hold in &status.holds {
@@ -231,6 +288,7 @@ pub fn create(args: &Args, env: &Env) -> Outcome {
             .map_err(|e| fail(e.into(), Some(&id)))?;
         true
     };
+    opened.start_sender(env);
     let record = runtime
         .repo()
         .layer(&id)
@@ -476,15 +534,21 @@ pub fn checkpoint(args: &Args, env: &Env) -> Outcome {
     args.no_words()?;
     let target = target(args, env, None)?;
     let readied = ready(&target)?;
-    checkpoint_of(&target, readied)
+    let reply = checkpoint_of(&target, readied);
+    target.opened.start_sender(env);
+    reply
 }
 
 fn checkpoint_of(target: &Target, readied: Option<&str>) -> Outcome {
-    match target
+    let checkpoint = target
         .runtime()
         .checkpoint(&target.layer, None)
-        .map_err(|e| target.fail(e))?
-    {
+        .map_err(|e| target.fail(e))?;
+    checkpoint_reply(target, readied, checkpoint)
+}
+
+fn checkpoint_reply(target: &Target, readied: Option<&str>, checkpoint: Checkpoint) -> Outcome {
+    match checkpoint {
         Checkpoint::Complete { position, report } => {
             let mut value = report_json(&report);
             value["layer"] = json!(target.layer);
@@ -679,6 +743,7 @@ pub fn hook_paths(args: &Args, env: &Env) -> Outcome {
     if hook.finish_checkpoint {
         start_finisher(env, &target);
     }
+    target.opened.start_sender(env);
     let saved = hook.saved.as_ref().map_or(0, |r| r.saved.len());
     Ok(Reply::new(
         hook_json("paths", &target, &hook, readied),
@@ -707,13 +772,18 @@ fn command_of(env: &Env, target: &Target, readied: Option<&str>) -> Outcome {
     if hook.finish_checkpoint {
         start_finisher(env, target);
     }
+    target.opened.start_sender(env);
     Ok(Reply::new(
         hook_json("command", target, &hook, readied),
         "marked dirty",
     ))
 }
 
-/// The turn-end hook: a checkpoint.
+/// The turn-end hook: a checkpoint, then the clean close (vcs.md section 10) when no session
+/// has an open turn left in the Layer, so a machine restart while the Layer sits idle between
+/// turns finds nothing to recover. The session's own turn ends first. A subagent's stop
+/// (`SubagentStop`) ends only the subagent's turn: its parent is still at work in the Layer,
+/// so it checkpoints and leaves the Layer open.
 pub fn hook_stop(args: &Args, env: &Env) -> Outcome {
     args.only(&["agent"])?;
     args.no_words()?;
@@ -722,9 +792,90 @@ pub fn hook_stop(args: &Args, env: &Env) -> Outcome {
         return skipped("stop");
     };
     let readied = ready(&target)?;
-    let mut reply = checkpoint_of(&target, readied)?;
+    if let Some(session) = &payload.session {
+        let control = target.runtime().paths(&target.layer).control_dir();
+        turn::close_turn(&control, session).map_err(|e| target.fail(e))?;
+    }
+    let mut reply = if payload.event.as_deref() == Some("SubagentStop") {
+        let mut reply = checkpoint_of(&target, readied)?;
+        reply.result["closed"] = json!(false);
+        reply
+    } else {
+        let closing = target
+            .runtime()
+            .checkpoint_and_close(&target.layer)
+            .map_err(|e| target.fail(e))?;
+        let mut reply = match closing.checkpoint {
+            Some(checkpoint) => checkpoint_reply(&target, readied, checkpoint)?,
+            None => {
+                let mut value = report_json(&Report::default());
+                value["layer"] = json!(target.layer);
+                value["checkpointed"] = Value::Null;
+                value["readied"] = json!(readied);
+                Reply::new(value, "nothing to checkpoint: the Layer is not live")
+            }
+        };
+        reply.result["closed"] = json!(closing.closed);
+        reply
+    };
     reply.result["hook"] = json!("stop");
+    target.opened.start_sender(env);
     Ok(reply)
+}
+
+/// `layer close`: the clean close at the end of a session (vcs.md section 10, "Unclean-start
+/// recovery"): a complete checkpoint, then the Layer's open mark goes, so a restart finds
+/// nothing to recover in it. `--session` (or `JAVELIN_SESSION`) ends that session's turn
+/// first. A Layer another session still has an open turn in, or whose checkpoint is pending,
+/// stays open: that is data (`closed: false` with the reason), not an error. A Layer that is
+/// not live is closed already. The Layer stays: removing it (section 4's close, with its trash
+/// wait and recovery destination) is not built.
+pub fn close(args: &Args, env: &Env) -> Outcome {
+    args.only(&["session"])?;
+    args.no_words()?;
+    let target = target(args, env, None)?;
+    if let Some(session) = args.value("session").or_else(|| env.var("JAVELIN_SESSION")) {
+        let control = target.runtime().paths(&target.layer).control_dir();
+        turn::close_turn(&control, session).map_err(|e| target.fail(e))?;
+    }
+    let closing = target
+        .runtime()
+        .checkpoint_and_close(&target.layer)
+        .map_err(|e| target.fail(e))?;
+    let checkpointed = match &closing.checkpoint {
+        Some(Checkpoint::Complete { position, .. }) => Some(*position),
+        _ => None,
+    };
+    let reason = if closing.closed {
+        None
+    } else if !closing.open_turns.is_empty() {
+        Some("open_turn")
+    } else {
+        Some("pending_capture")
+    };
+    target.opened.start_sender(env);
+    let text = match reason {
+        None => format!("Layer {} closed cleanly", target.layer),
+        Some(why) => format!(
+            "Layer {} left open: {}",
+            target.layer,
+            why.replace('_', " ")
+        ),
+    };
+    Ok(Reply::new(
+        json!({
+            "layer": target.layer,
+            "closed": closing.closed,
+            "reason": reason,
+            "open_turns": closing.open_turns,
+            "checkpointed": checkpointed,
+            "next": match reason {
+                Some("pending_capture") => Some(format!("javelin core checkpoint --layer {}", target.layer)),
+                _ => None,
+            },
+        }),
+        text,
+    ))
 }
 
 /// The session-start hook: the one hook that waits, and only for its own Layer. A lazy Layer
@@ -770,7 +921,17 @@ pub fn hook_session_start(args: &Args, env: &Env) -> Outcome {
             status.holds.len()
         ));
     }
+    if let Some(line) = outstanding_text(&status) {
+        context.push(format!("Javelin: {line}."));
+    }
+    if status.recovery.restored > 0 || status.recovery.recovered_from_node > 0 {
+        context.push(
+            "After a restart, recovery restored or kept files in this Layer: `javelin core recovery`."
+                .to_owned(),
+        );
+    }
     let context = context.join(" ");
+    target.opened.start_sender(env);
     Ok(Reply::new(
         json!({
             "hook": "session_start",

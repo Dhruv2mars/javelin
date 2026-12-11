@@ -16,6 +16,8 @@ use crate::{
 pub struct Payload {
     pub cwd: Option<PathBuf>,
     pub session: Option<String>,
+    /// The agent tool's event name (`hook_event_name`), such as `Stop` or `SubagentStop`.
+    pub event: Option<String>,
     /// Absolute paths the tool touched.
     pub paths: Vec<PathBuf>,
 }
@@ -102,6 +104,7 @@ impl Payload {
         Self {
             cwd,
             session,
+            event: value.get("hook_event_name").and_then(text),
             paths,
         }
     }

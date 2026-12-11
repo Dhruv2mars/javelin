@@ -5,18 +5,16 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
-use javelin_layer::{MachineLogs, Runtime, sender_paths};
+use javelin_layer::{MachinePublish, Outstanding, Runtime, recovered_this_boot, sender_paths};
 use javelin_machine::{ChargeKind, Layout, LimitKind, Machine, RepoName, Slots, trash::Trash};
 use javelin_model::{DeviceId, ErrorCode};
 use javelin_os::FileLock;
 use javelin_sender::{
-    Interactive, OneNode, Parts, Settings, SystemClock,
-    mock::MockNode,
+    Interactive, RunEnd, Settings,
     os_job::{JobCommand, JobStatus, LaunchdAgent, SystemdJob},
-    sync_interactive, sync_os_job,
+    run_sender, sync_interactive, sync_os_job,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +23,7 @@ use crate::{
     context::{Env, Fault, Place, absolute, fail, state_name},
     contract::{Failure, Outcome, Reply},
     layer::{self, status_json},
+    node,
 };
 
 /// The OS retry job this binary installs for a machine root (section 10, "The OS retry job").
@@ -212,16 +211,39 @@ pub fn status(args: &Args, env: &Env) -> Outcome {
         counts.insert(state.into(), json!(0));
     }
     let mut total_layers = 0;
-    for repo in repos(layout) {
-        let Ok(repo) = machine.repo(&repo) else {
+    let mut publishes: Option<Vec<MachinePublish>> = None;
+    let mut recovering = Vec::new();
+    for name in repos(layout) {
+        let Ok(runtime) = Runtime::new(&machine, &name) else {
             continue;
         };
-        for record in repo.layers().unwrap_or_default() {
+        // The queue is the machine's: any repo's runtime lists every Layer's Publishes.
+        if publishes.is_none() {
+            publishes = runtime.machine_publishes().ok();
+        }
+        for record in runtime.repo().layers().unwrap_or_default() {
             total_layers += 1;
             let slot = &mut counts[state_name(record.state)];
             *slot = json!(slot.as_u64().unwrap_or(0) + 1);
+            if let Ok(recovery) = runtime.recovery_status(&record.id)
+                && (recovery.unclean
+                    || recovery.resend
+                    || recovery.restored > 0
+                    || recovery.recovered_from_node > 0)
+            {
+                recovering.push(json!({
+                    "repo": name.as_str(),
+                    "layer": record.id,
+                    "unclean": recovery.unclean,
+                    "resend": recovery.resend,
+                    "restored": recovery.restored,
+                    "recovered_from_node": recovery.recovered_from_node,
+                }));
+            }
         }
     }
+    let publishes = publishes.unwrap_or_default();
+    let publish_counts = publish_counts(&publishes);
     let live_layers = counts["live"].as_u64().unwrap_or(0);
     let space = machine.volume().space().ok();
     let paths = sender_paths(layout);
@@ -282,7 +304,25 @@ pub fn status(args: &Args, env: &Env) -> Outcome {
             "charged": trash_charged,
             "unrecorded": unrecorded(layout, &listing).len(),
         },
-        "recovery": {"items": count_dir(&layout.recovery_dir())},
+        "publishes": {
+            "count": publishes.len(),
+            "queued": publish_counts.0,
+            "sent": publish_counts.1,
+            "failed": publish_counts.2,
+            "shown": publishes.len().min(LIST),
+            "more": publishes.len() > LIST,
+            "list": publishes.iter().take(LIST).map(publish_json).collect::<Vec<_>>(),
+        },
+        "recovery": {
+            "items": count_dir(&layout.recovery_dir()),
+            "recovered_this_boot": recovered_this_boot(&machine),
+            "layers": {
+                "count": recovering.len(),
+                "shown": recovering.len().min(LIST),
+                "more": recovering.len() > LIST,
+                "list": recovering.iter().take(LIST).collect::<Vec<_>>(),
+            },
+        },
         "unavailable": unavailable(),
     });
     let mut text = String::new();
@@ -311,14 +351,46 @@ pub fn status(args: &Args, env: &Env) -> Outcome {
         listing.records.len(),
         listing.records.iter().map(|r| r.entries).sum::<u64>(),
     );
+    text += &format!(
+        "\npublishes: {} queued, {} sent and unresolved, {} failed",
+        publish_counts.0, publish_counts.1, publish_counts.2
+    );
+    if !recovering.is_empty() {
+        text += &format!(
+            "\nrecovery: {} Layers recovering or recovered (javelin core recovery)",
+            recovering.len()
+        );
+    }
     Ok(Reply::new(result, text))
+}
+
+/// Lists in status show at most this many entries; `count` is always the whole.
+const LIST: usize = 100;
+
+/// Queued (never sent), sent and unresolved, and failed (conflicted, refused or waiting on a
+/// sign-in: parked) Publishes.
+fn publish_counts(publishes: &[MachinePublish]) -> (usize, usize, usize) {
+    let mut counts = (0, 0, 0);
+    for publish in publishes {
+        match publish.state {
+            Outstanding::Queued { .. } => counts.0 += 1,
+            Outstanding::Sent { .. } => counts.1 += 1,
+            Outstanding::Parked { .. } => counts.2 += 1,
+        }
+    }
+    counts
+}
+
+fn publish_json(publish: &MachinePublish) -> Value {
+    let mut value = serde_json::to_value(&publish.state).unwrap_or(Value::Null);
+    value["layer"] = json!(publish.layer);
+    value
 }
 
 /// What section 11's status names that the local core can't answer yet, and why.
 fn unavailable() -> Value {
     json!({
         "behind": "news from the node is not built: how far behind the Layer is, and its age",
-        "conflicts": "Publish is not built",
         "watcher_coverage": "the Linux watcher is not wired into the command line",
         "dependency_trees": "dependency trees (section 5) are not built",
         "ignored_new_paths": "capture does not count the new paths the default rules ignored yet",
@@ -419,49 +491,18 @@ fn device_written(path: &Path) -> Result<DeviceId, Failure> {
         .map_err(|e| Failure::new(ErrorCode::Corrupt, e.to_string(), "javelin core doctor"))
 }
 
-/// The node `sync` talks to. The node protocol isn't built: the only node is the mock one, in
-/// a folder (`mock:<folder>`), which any number of processes share.
-fn node(args: &Args, env: &Env) -> Result<(String, MockNode), Failure> {
-    let spec = args
-        .value("node")
-        .or_else(|| env.var("JAVELIN_NODE"))
-        .ok_or_else(|| {
-            Failure::not_built(
-                "sync",
-                "no node client exists yet; the only node is the mock one (--node mock:<folder>)",
-            )
-        })?;
-    let Some(folder) = spec.strip_prefix("mock:") else {
-        return Err(Failure::not_built(
-            "sync",
-            "the node protocol is not built; only --node mock:<folder> is served",
-        ));
-    };
-    let folder = absolute(env, folder);
-    let node = MockNode::in_folder(&folder).map_err(|e| fail(Fault::from(e), None))?;
-    Ok((spec.to_owned(), node))
-}
-
-/// `sync`: sends every queued log to the node and waits only for what was queued when it
-/// started (section 10). `--os-job` is the OS retry job's run: until the queue is empty.
+/// `sync`: sends every queued log and Publish to the node and waits only for what was queued
+/// when it started (section 10). `--os-job` is the OS retry job's run: until the queue is
+/// empty. Interactive, it starts the sender for whatever is still queued when it returns
+/// (offline, or queued meanwhile): the OS-job run is the drainer itself and starts nothing.
 pub fn sync(args: &Args, env: &Env) -> Outcome {
     args.only(&["node", "os-job"])?;
     args.no_words()?;
     let place = Place::new(args, env, None)?;
+    let node = node::required(args, env, "sync")?;
     let machine = place.machine()?;
     let layout = machine.layout().clone();
-    let (_, node) = node(args, env)?;
-    let repo = place
-        .repo(args, env)
-        .map(|r| r.as_str().to_owned())
-        .unwrap_or_else(|_| "default".into());
-    let parts = Parts {
-        paths: sender_paths(&layout),
-        logs: Arc::new(MachineLogs::new(layout.clone())),
-        nodes: Arc::new(OneNode::new(&repo, Arc::new(node))),
-        device: device(&layout)?,
-        clock: Arc::new(SystemClock::new()),
-    };
+    let parts = node::parts(&layout, &node)?;
     let settings = Settings::default();
     if args.switch("os-job") {
         let code = sync_os_job(&parts, &settings, None).map_err(|e| fail(e.into(), None))?;
@@ -475,7 +516,9 @@ pub fn sync(args: &Args, env: &Env) -> Outcome {
             ))
         };
     }
-    match sync_interactive(&parts, &settings).map_err(|e| fail(e.into(), None))? {
+    let synced = sync_interactive(&parts, &settings).map_err(|e| fail(e.into(), None));
+    node::start_sender(env, &layout, Some(&node));
+    match synced? {
         Interactive::Done { layers, publishes } => Ok(Reply::new(
             json!({"layers": layers, "publishes": publishes, "remaining": 0}),
             format!("sent: {layers} Layers, {publishes} Publishes"),
@@ -487,6 +530,42 @@ pub fn sync(args: &Args, env: &Env) -> Outcome {
         )
         .with_detail(json!({"remaining": remaining}))),
     }
+}
+
+/// `sender`: the machine's one on-demand worker (section 3), as the process other commands
+/// start. Unclean-start recovery runs first (opening the machine does it); then it holds the
+/// sender lock and drains the queues until it has nothing to do, and exits. A second one finds
+/// the lock held and exits at once. It hosts the network work only: the trash drain, spare
+/// clones and the Linux watcher are not wired into it yet.
+pub fn sender(args: &Args, env: &Env) -> Outcome {
+    args.only(&["node"])?;
+    args.no_words()?;
+    let place = Place::new(args, env, None)?;
+    let node = node::required(args, env, "sender")?;
+    let machine = place.machine()?;
+    let layout = machine.layout().clone();
+    let parts = node::parts(&layout, &node)?;
+    // With the OS retry job installed, an unreachable node is no reason to stay alive.
+    let installed = [Some(node.spec.as_str()), None].into_iter().any(|spec| {
+        RetryJob::for_root(env, &layout, spec)
+            .ok()
+            .and_then(|job| job.status().ok())
+            == Some(JobStatus::Current)
+    });
+    let settings = Settings {
+        retry_job_installed: installed,
+        ..Settings::default()
+    };
+    let end = run_sender(parts, settings, Vec::new()).map_err(|e| fail(e.into(), None))?;
+    let ran = end == RunEnd::Exited;
+    Ok(Reply::new(
+        json!({"ran": ran, "retry_job_installed": installed}),
+        if ran {
+            "sender done: nothing left to do"
+        } else {
+            "another sender is running"
+        },
+    ))
 }
 
 /// `setup`, the part that needs no sudo: makes the Javelin root, detects the volume's tier

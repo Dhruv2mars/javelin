@@ -6,13 +6,16 @@ use std::{collections::BTreeMap, ffi::OsString};
 use crate::contract::Failure;
 
 /// Flags that take a value. Everything else starting with `--` is a switch.
-const VALUED: [&str; 9] = [
-    "root", "repo", "layer", "node", "limit", "scope", "now", "agent", "after",
+const VALUED: [&str; 11] = [
+    "root", "repo", "layer", "node", "limit", "scope", "now", "agent", "after", "wait", "session",
 ];
 
 #[derive(Clone, Debug, Default)]
 pub struct Args {
     pub words: Vec<String>,
+    /// The command runs unclean-start recovery before it touches the machine (set by
+    /// dispatch: every command but `version`, `help`, `setup`, `status` and `doctor`).
+    pub recover: bool,
     values: BTreeMap<String, Vec<String>>,
     switches: Vec<String>,
 }
