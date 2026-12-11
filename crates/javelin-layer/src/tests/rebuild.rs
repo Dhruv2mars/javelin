@@ -4,7 +4,6 @@
 use std::fs;
 
 use javelin_capture::Checkpoint;
-use javelin_machine::Scope;
 use javelin_model::Mode;
 
 use super::support::*;
@@ -31,7 +30,7 @@ fn a_rebuild_from_base_and_log_is_the_folder_byte_for_byte() {
         text("run.sh", "#!/bin/sh\n"),
         text("becomes-link", "a file first"),
     ]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     let folder = fx.folder(&id);
     let steps: Vec<Box<dyn Fn()>> = vec![
         Box::new(|| {
@@ -85,7 +84,7 @@ fn a_rebuild_from_base_and_log_is_the_folder_byte_for_byte() {
 #[test]
 fn a_deleted_folder_is_rebuilt_on_the_next_call_and_a_damaged_one_on_request() {
     let fx = Fixture::new(&[text("a.txt", "a"), text("b/c.txt", "c")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     let edited = fx.write(&id, "a.txt", b"a, edited");
     let added = fx.write(&id, "b/new.txt", b"new");
     fx.runtime.hook(&id, &[edited, added]).unwrap();
