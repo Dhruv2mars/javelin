@@ -105,13 +105,14 @@ impl LayerIndex {
                     index.snapshot_len = bytes.len() as u64;
                     index.generation = generation;
                     snapshot_generation = Some(generation);
-                    for (path, entry) in entries {
-                        if entry.position.is_some_and(|at| at > tail) {
-                            damaged = true;
-                        } else {
-                            index.entries.insert(path, entry);
-                        }
-                    }
+                    let kept = entries.len();
+                    // The snapshot is written in path order, so the map is built in one pass
+                    // instead of an insert (and its comparisons) per entry.
+                    index.entries = entries
+                        .into_iter()
+                        .filter(|(_, entry)| entry.position.is_none_or(|at| at <= tail))
+                        .collect();
+                    damaged |= index.entries.len() != kept;
                 }
                 None => {
                     index.rebuilt = true;
