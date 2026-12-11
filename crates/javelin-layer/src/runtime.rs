@@ -162,6 +162,14 @@ impl Runtime {
         Ok(self.repo.create(options, &mut pressure)?)
     }
 
+    /// The machine's and the repo's own recovery: half-made Layers finished or removed, an
+    /// interrupted base swap settled. What every operation runs first, for a command (a list)
+    /// that touches no one Layer.
+    pub fn recover(&self) -> Result<javelin_machine::Recovered> {
+        let mut pressure = self.pressure(None);
+        Ok(self.repo.recover(&mut pressure)?)
+    }
+
     /// Makes the Layer's folder.
     pub fn materialize(&self, id: &LayerId) -> Result<Materialized> {
         self.enter(id)?;
