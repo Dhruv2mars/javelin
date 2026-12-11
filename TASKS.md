@@ -69,6 +69,14 @@ Conflicts between the existing code and the locked spec (the spec wins):
 - Framing: the outbox frames with SHA-256; the save log frames with CRC32C as the node draft says.
 - Trash: `src/workspace.rs` deletes Layer folders without records or a byte check; the spec's
   trash queue replaces it.
+- Error codes: the spec's table has thirteen codes and none for bad input, a missing Layer,
+  damaged storage, a held lock, an I/O failure or an unsupported volume, though every error must
+  carry a code. `ErrorCode` adds `invalid_input`, `not_found`, `corrupt`, `busy`, `conflict`,
+  `io_error`, `unsupported` and `large_file_held` (the size-cap hold). The owner should confirm
+  these names in the spec before the agent interface ships.
+- Paths: a name only one platform cannot hold (a Windows device name, names differing only in
+  case) stays a valid repository path; the platform holds it when it materializes the Layer.
+  `RepoPath` refuses only what escapes the root or aliases `.javelin`.
 - Commands: `javelin status`, `sync` and `layer` talk to the current node. The new engine's
   commands go under `javelin core` until the node protocol is locked and the old path is removed.
 
