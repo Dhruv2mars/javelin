@@ -21,8 +21,17 @@
 //! platform binary (Apple's own code-signed system code, which System Integrity Protection
 //! keeps everyone out of, this user included): it is listed in [`Snapshot::system`]. A stock Mac
 //! runs several (ScreenTimeAgent, lsd, nsurlsessiond); counting them, too, would leave nothing
-//! idle. Any other refused process of this same user, and any failed read of a process that was
-//! not refused, stays unknown and blocks hibernation, the byte check and an Update.
+//! idle. On Linux the same holds for a refused process of this user that the kernel keeps this
+//! user out of: one marked non-dumpable, which shows as the files in its `/proc/<pid>`
+//! belonging to root (it began with other credentials and dropped to this user, as
+//! `(sd-pam)`, `sshd-session` and a `sudo` waiting for its password do, or it shields
+//! itself), or one holding a capability this process lacks (`systemd --user`). Every login has
+//! several, and their
+//! working folder and open files cannot be read by anyone but root. If such a process does
+//! write into a Layer, the byte check still keeps what it wrote before the check; only a write
+//! between a file's check and its unlink is beyond this pass. Any other refused process of
+//! this same user, and any failed read of a process that was not refused, stays unknown and
+//! blocks hibernation, the byte check and an Update.
 
 use std::{
     collections::HashMap,
@@ -163,9 +172,9 @@ pub enum Uninspected {
     /// Another user's process: reported in [`Snapshot::others`], not counted as using this
     /// user's folders.
     OtherUser,
-    /// An operating-system binary the system protects from inspection (macOS: a platform
-    /// binary under System Integrity Protection) that runs as this user: reported in
-    /// [`Snapshot::system`], not counted. No user code runs in it.
+    /// A process of this user that the system itself keeps this user out of (macOS: a platform
+    /// binary under System Integrity Protection; Linux: a non-dumpable process, or one
+    /// with a capability this process lacks): reported in [`Snapshot::system`], not counted.
     System,
 }
 
@@ -174,8 +183,8 @@ pub enum Uninspected {
 pub struct Refusal<'a> {
     /// Its user IDs, where they could be read.
     pub uids: Option<&'a [u32]>,
-    /// The system says it is a protected operating-system binary (macOS: code-signing status
-    /// CS_PLATFORM_BINARY). Always false on Linux.
+    /// The system itself keeps this user out of it (macOS: code-signing status
+    /// CS_PLATFORM_BINARY; Linux: non-dumpable, or holding a capability this process lacks).
     pub platform: bool,
 }
 
@@ -691,7 +700,7 @@ mod imp {
                     };
                     let refusal = Refusal {
                         uids: uids.as_deref(),
-                        platform: false,
+                        platform: me != 0 && (non_dumpable(&base) || more_capable(pid)),
                     };
                     let verdict = uninspected(policy, failure, me, refusal);
                     snapshot.uninspected(pid, verdict);
@@ -699,6 +708,30 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// The kernel gives what is inside a non-dumpable process's `/proc/<pid>` to root (the
+    /// folder itself stays the user's), whatever user it runs as, and then refuses that user
+    /// its working folder, descriptors and maps.
+    fn non_dumpable(base: &Path) -> bool {
+        fs::metadata(base.join("fd")).is_ok_and(|entry| entry.uid() == 0)
+    }
+
+    /// The process holds a capability this one lacks, which is the other reason the kernel
+    /// refuses a process of the same user (`systemd --user` keeps CAP_WAKE_ALARM).
+    fn more_capable(pid: u32) -> bool {
+        let permitted = |path: String| {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|status| text::status_permitted(&status))
+        };
+        match (
+            permitted(format!("/proc/{pid}/status")),
+            permitted("/proc/self/status".into()),
+        ) {
+            (Some(theirs), Some(mine)) => theirs & !mine != 0,
+            _ => false,
+        }
     }
 
     /// A process's real, effective, saved and filesystem user IDs, if they can be read.
@@ -815,6 +848,14 @@ mod text {
             .collect::<Result<_, _>>()
             .ok()?;
         (uids.len() == 4).then_some(uids)
+    }
+
+    /// The permitted capability set from /proc/<pid>/status.
+    pub fn status_permitted(status: &str) -> Option<u64> {
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapPrm:"))?;
+        u64::from_str_radix(line.trim(), 16).ok()
     }
 
     #[derive(Debug, Eq, PartialEq)]
