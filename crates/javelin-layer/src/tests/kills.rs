@@ -12,6 +12,7 @@ use javelin_sender::Interactive;
 
 use super::{
     hibernation::{base_files, idle_layer, later},
+    outside::{assert_consistent, outside_fixture},
     support::*,
 };
 use crate::{Hibernation, Narrowed, Reopen, Runtime};
@@ -324,5 +325,57 @@ fn a_narrow_killed_at_any_step_is_finished_or_undone_by_the_next() {
         runtime.drain_trash().unwrap();
         // The narrowed-away save is still in the log: nothing saved is lost.
         assert_eq!(saved(&fx, &id), log_before, "{point}");
+    }
+}
+
+/// A write outside a sparse Layer's scope, killed anywhere between its save and the scope
+/// change, by the hook or by the checkpoint's scan: the next call saves it and widens the
+/// scope (with its charge and marker), so its later delete is recorded.
+#[test]
+fn a_write_outside_the_scope_killed_at_any_step_is_saved_and_widened_by_the_next() {
+    let points = [
+        ("save:queued", false),
+        ("widen:merged", true),
+        ("widen:committed", true),
+        ("save:widened", false),
+        ("save:appended", false),
+        ("save:hooked", false),
+    ];
+    for role in ["save", "checkpoint"] {
+        for (point, machine) in points {
+            if role == "checkpoint" && point == "save:hooked" {
+                continue;
+            }
+            let (fx, id) = outside_fixture();
+            fx.write(&id, "saved.txt", b"outside the scope");
+            kill_at(&fx, &id, role, point, machine);
+            let runtime = fx.reopened();
+            complete(&runtime, &id);
+            assert_eq!(
+                saved_bytes(&fx, &id, "saved.txt"),
+                b"outside the scope",
+                "{role} at {point}"
+            );
+            let record = runtime.repo().layer(&id).unwrap();
+            assert!(
+                record.scope.in_scope(&p("saved.txt")),
+                "{role} at {point}: {:?}",
+                record.scope
+            );
+            assert!(
+                !runtime.paths(&id).scope_intent().exists(),
+                "{role} at {point}"
+            );
+            assert_consistent(&fx, &id);
+            fs::remove_file(fx.folder(&id).join("saved.txt")).unwrap();
+            complete(&runtime, &id);
+            assert!(
+                matches!(
+                    saved(&fx, &id).get("saved.txt"),
+                    Some(PathState::Deleted { .. })
+                ),
+                "{role} at {point}"
+            );
+        }
     }
 }

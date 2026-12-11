@@ -14,6 +14,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
+    time::Duration,
 };
 
 use javelin_model::{ContentId, ErrorCode, Mode, Position, RepoPath};
@@ -25,11 +26,11 @@ use crate::{
     hold::{Hold, Holds},
     ignore::{FolderProbe, IgnoreRules, Origin, State},
     index::{IndexEntry, Known, LayerIndex},
-    lock::{LockRef, SaveLock, mark_dirty},
+    lock::{HOOK_LOCK_WAIT, LockRef, SaveLock, append_pending, mark_dirty},
     on_disk,
     secret::{self, Allowlist, Finding},
     sink::{Change, SaveSink},
-    snapshot::{self, Snapshot, Taken},
+    snapshot::{self, READ_WINDOW_NS, Snapshot, Taken},
     stat::{self, Kind, Stat, now_ns},
 };
 
@@ -164,6 +165,11 @@ pub struct Report {
     /// Paths that kept changing while being read; they keep their last saved state and are
     /// read again next time.
     pub uncertain: Vec<RepoPath>,
+    /// Paths written too recently to read without a clone or an exclusive open (see
+    /// `snapshot`); they keep their last saved state and are read again from `settles_at`.
+    pub unsettled: Vec<RepoPath>,
+    /// When every unsettled path can be read, nanoseconds since the epoch.
+    pub settles_at: Option<i64>,
     /// Entries capture can't represent: names that aren't valid repo paths, sockets, devices.
     pub unsupported: Vec<String>,
     /// A hook met folders it may not walk; the Layer was marked dirty for the checkpoint.
@@ -179,10 +185,24 @@ impl Report {
         self.settled.extend(other.settled);
         self.ignored.extend(other.ignored);
         self.uncertain.extend(other.uncertain);
+        self.unsettled.extend(other.unsettled);
+        self.settles_at = self.settles_at.max(other.settles_at);
         self.unsupported.extend(other.unsupported);
         self.folders_left |= other.folders_left;
         self.stats += other.stats;
         self.hashed += other.hashed;
+    }
+
+    /// Paths seen but not read: they keep their last saved state, so the change they hold is
+    /// still to be saved. Empty when the capture is complete.
+    pub fn unread(&self) -> Vec<RepoPath> {
+        let paths: BTreeSet<RepoPath> = self
+            .unsettled
+            .iter()
+            .chain(&self.uncertain)
+            .cloned()
+            .collect();
+        paths.into_iter().collect()
     }
 
     /// How many new paths the default rules (not the repo's) ignored.
@@ -375,6 +395,12 @@ impl Ctx<'_> {
                 // It changed under the reader: keep its last saved state, read it next time.
                 seen(acc, &path);
                 acc.report.uncertain.push(path);
+                return Ok(());
+            }
+            Taken::Unsettled { at } => {
+                seen(acc, &path);
+                acc.report.unsettled.push(path);
+                acc.report.settles_at = acc.report.settles_at.max(Some(at));
                 return Ok(());
             }
         };
@@ -634,6 +660,26 @@ impl<'a> Session<'a> {
         self.holds.save()?;
         self.index.write()?;
         Ok(std::mem::take(&mut self.report))
+    }
+
+    /// Reads unsettled and uncertain files again, first waiting out the read window of the
+    /// unsettled ones, for at most `READ_ROUNDS` more rounds. Scans and finishers wait;
+    /// hooks and journal checkpoints don't, they queue (see [`keep_unread`]).
+    pub(crate) fn read_again(&mut self, sink: &mut dyn SaveSink, walk: bool) -> Result<()> {
+        for _ in 0..READ_ROUNDS {
+            if self.report.unsettled.is_empty() && self.report.uncertain.is_empty() {
+                break;
+            }
+            if let Some(at) = self.report.settles_at.take() {
+                let wait = at.saturating_sub(now_ns()).clamp(0, READ_WINDOW_NS);
+                std::thread::sleep(Duration::from_nanos(wait as u64));
+            }
+            let rest = self.report.unread();
+            self.report.unsettled.clear();
+            self.report.uncertain.clear();
+            self.reconcile(sink, Target::Paths(&rest), walk)?;
+        }
+        Ok(())
     }
 
     /// After a checkpoint through `position` flushed the log: compact a grown index, and drop
@@ -992,6 +1038,22 @@ fn absent(
         }
     }
     out.into_iter().collect()
+}
+
+/// Rounds of [`Session::read_again`].
+const READ_ROUNDS: usize = 2;
+
+/// Puts the paths a session saw but couldn't read into the pending file, so the next lock
+/// taker reads them again; if that can't be done, marks the Layer dirty. Either way their
+/// change is never dropped. Run after the session's last drain.
+pub(crate) fn keep_unread(dirs: &LayerDirs, unread: &[RepoPath]) -> Result<bool> {
+    if unread.is_empty() {
+        return Ok(false);
+    }
+    if !append_pending(dirs, unread, HOOK_LOCK_WAIT)? {
+        mark_dirty(&dirs.control)?;
+    }
+    Ok(true)
 }
 
 /// Turns absolute paths into repo paths inside the Layer folder. Paths outside it, inside its

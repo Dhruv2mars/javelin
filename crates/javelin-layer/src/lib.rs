@@ -27,6 +27,7 @@ mod error;
 mod kill;
 mod logs;
 mod ops;
+mod outside;
 mod pressure;
 mod publish;
 mod published;
