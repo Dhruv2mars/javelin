@@ -15,5 +15,12 @@ thiserror = "2.0.21"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 
+# The sender and sync as real processes, wired to the folder-backed fake log and mock node:
+# the process tests spawn it and the probe measures it. The CLI's entry replaces it once the
+# save log and a node client exist.
+[[bin]]
+name = "sender-harness"
+path = "src/bin/sender-harness.rs"
+
 [dev-dependencies]
 tempfile = "3.27.0"
