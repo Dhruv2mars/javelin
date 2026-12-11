@@ -490,3 +490,58 @@ fn an_unresolved_publish_is_asked_again_with_backoff_and_the_sender_still_exits(
     ));
     assert_eq!(step_at(&machine, &mut sender, 92.0), Step::Exit);
 }
+
+#[test]
+fn a_new_publish_on_a_layer_owes_nothing_to_the_backoff_of_one_settled_elsewhere() {
+    let machine = Machine::new();
+    let mock = Arc::new(MockNode::in_memory());
+    mock.set_faults(Faults {
+        hold_publishes: true,
+        ..Faults::default()
+    })
+    .unwrap();
+    let node = Arc::new(Counting {
+        inner: mock.clone(),
+        publish_calls: AtomicUsize::new(0),
+    });
+    let mut sender = Sender::new(machine.parts(node.clone()), Settings::default(), Vec::new());
+    let layer = machine.layer();
+    save(&machine, layer, "a");
+    let checkpoint = save(&machine, layer, "checkpoint");
+    let request = |path: &str| PublishRequest {
+        action: ActionId::generate().unwrap(),
+        layer,
+        observed_base: 0,
+        checkpoint,
+        changes: vec![Change {
+            path: RepoPath::parse(path).unwrap(),
+            new: Some(Entry {
+                content: ContentId::of(b"a"),
+                mode: Mode::File,
+            }),
+        }],
+    };
+    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
+    machine
+        .queue
+        .queue_publish(&lock, &request("src/a.rs"))
+        .unwrap();
+    drop(lock);
+    step_at(&machine, &mut sender, 2.0);
+    step_at(&machine, &mut sender, 2.0);
+    assert_eq!(node.publish_calls.load(Ordering::SeqCst), 1);
+    // A sync settles it between the sender's looks, and the agent publishes again.
+    mock.set_faults(Faults::default()).unwrap();
+    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
+    machine
+        .queue
+        .remove(javelin_sender::ItemName::Publish(layer))
+        .unwrap();
+    let next = request("src/b.rs");
+    machine.queue.queue_publish(&lock, &next).unwrap();
+    drop(lock);
+    step_at(&machine, &mut sender, 2.0);
+    assert_eq!(node.publish_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.versions().unwrap()[0].action, next.action);
+    assert!(machine.queue.is_empty().unwrap());
+}

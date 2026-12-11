@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use javelin_model::{DeviceId, LayerId, Position};
+use javelin_model::{ActionId, DeviceId, LayerId, Position};
 use javelin_os::{FileLock, ProcessRef};
 
 use crate::{
@@ -143,6 +143,7 @@ enum Done {
     Publish {
         repo: String,
         layer: LayerId,
+        action: ActionId,
         result: Result<PublishSent, SendError>,
     },
 }
@@ -157,8 +158,9 @@ pub struct Sender {
     publishing: BTreeMap<LayerId, String>,
     running: usize,
     repos: BTreeMap<String, Backoff>,
-    /// Queued Publishes the node holds undecided: each is asked again with its own backoff.
-    unresolved: BTreeMap<LayerId, Backoff>,
+    /// Queued Publishes the node holds undecided, by action: each is asked again with its own
+    /// backoff, and its entry goes when that action leaves the queue.
+    unresolved: BTreeMap<ActionId, (LayerId, Backoff)>,
     next_window: Duration,
     last_reason: Duration,
     done_tx: mpsc::Sender<Done>,
@@ -227,19 +229,23 @@ impl Sender {
             Done::Publish {
                 repo,
                 layer,
+                action,
                 result,
             } => {
                 self.publishing.remove(&layer);
                 match &result {
                     // Undecided, or its log not yet there: never asked again at once.
                     Ok(PublishSent::InFlight | PublishSent::Waiting) => {
-                        let state = self.unresolved.entry(layer).or_default();
+                        let (_, state) = self
+                            .unresolved
+                            .entry(action)
+                            .or_insert((layer, Backoff::default()));
                         state.attempts += 1;
                         state.next_at =
                             now + backoff(state.attempts, jitter(), self.settings.max_backoff);
                     }
                     Ok(_) => {
-                        self.unresolved.remove(&layer);
+                        self.unresolved.remove(&action);
                     }
                     Err(_) => {}
                 }
@@ -314,6 +320,9 @@ impl Sender {
                     .push(item.layer);
             }
         }
+        // Backoff belongs to an action: it goes once its Layer has no queued Publish.
+        self.unresolved
+            .retain(|_, (layer, _)| items.publishes.binary_search(layer).is_ok());
         let mut publishes: Vec<(String, Arc<dyn Node>, LayerId)> = Vec::new();
         for &layer in &items.publishes {
             if let Some(repo) = self.publishing.get(&layer) {
@@ -331,7 +340,7 @@ impl Sender {
             network = true;
             let state = self.repos.get(&route.repo).copied().unwrap_or_default();
             reachable |= !state.unreachable;
-            let asked = self.unresolved.get(&layer).is_some_and(|s| now < s.next_at);
+            let asked = self.asked_recently(layer, now)?;
             if now < state.next_at || asked || self.uploading.contains_key(&layer) {
                 continue;
             }
@@ -383,12 +392,21 @@ impl Sender {
             }
             // Logs first: a queued Publish goes once its own log is on the node, checked and
             // frozen in one step under its save lock.
-            if let Prepared::Send { item, was_sent } = self.shared.prepare_publish(layer, None)? {
-                self.spawn_publish(repo, node, layer, item, was_sent);
+            if let Prepared::Send {
+                item,
+                was_sent,
+                action,
+            } = self.shared.prepare_publish(layer, None)?
+            {
+                self.spawn_publish(repo, node, layer, item, was_sent, action);
             }
         }
         let mut wake = self.next_window.min(exit_at.max(now));
-        for state in self.repos.values().chain(self.unresolved.values()) {
+        for state in self
+            .repos
+            .values()
+            .chain(self.unresolved.values().map(|(_, state)| state))
+        {
             if state.next_at > now {
                 wake = wake.min(state.next_at);
             }
@@ -420,6 +438,27 @@ impl Sender {
         let offline = self.repos.values().any(|state| state.unreachable);
         let queued = !self.shared.queue.is_empty()?;
         Ok(queued && (!offline || !self.settings.retry_job_installed))
+    }
+
+    /// Whether the Layer's queued Publish is the action the node last left undecided, asked
+    /// too recently to ask again. An entry for an action that has left the queue (settled by
+    /// a sync, replaced by a new one) goes, so a new action never inherits its backoff. Reads
+    /// the item only for a Layer that has an entry.
+    fn asked_recently(&mut self, layer: LayerId, now: Duration) -> io::Result<bool> {
+        if !self.unresolved.values().any(|(l, _)| *l == layer) {
+            return Ok(false);
+        }
+        let current = self
+            .shared
+            .queue
+            .read_publish(layer)?
+            .and_then(|item| item.request.request().ok())
+            .map(|request| request.action);
+        self.unresolved
+            .retain(|action, (l, _)| *l != layer || Some(*action) == current);
+        Ok(current
+            .and_then(|action| self.unresolved.get(&action))
+            .is_some_and(|(_, state)| now < state.next_at))
     }
 
     fn park_no_route(&self, name: ItemName) -> io::Result<()> {
@@ -457,6 +496,7 @@ impl Sender {
         layer: LayerId,
         item: PublishItem,
         was_sent: bool,
+        action: ActionId,
     ) {
         self.publishing.insert(layer, repo.clone());
         self.running += 1;
@@ -468,6 +508,7 @@ impl Sender {
             let _ = tx.send(Done::Publish {
                 repo,
                 layer,
+                action,
                 result,
             });
             wake_sender(&wake);

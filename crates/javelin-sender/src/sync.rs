@@ -106,23 +106,23 @@ fn drain_pass(shared: &Shared, parts: &Parts, only: Option<&Targets>) -> io::Res
         if only.is_some_and(|t| !t.publishes.contains_key(&layer)) {
             continue;
         }
+        // An interactive sync parks or sends only the action it recorded, never one queued
+        // since.
+        let expect = only.and_then(|t| t.publishes.get(&layer)).copied();
         let Some(route) = parts.nodes.route(layer)? else {
             let why = Why::new(
                 ParkReason::NoRoute,
                 "no_route",
                 "no node is known for this Layer",
             );
-            shared.park(ItemName::Publish(layer), &why)?;
-            pass.progressed = true;
+            pass.progressed |= shared.park_publish(layer, expect, &why)?;
             continue;
         };
         if offline.contains(&route.repo) {
             continue;
         }
-        // An interactive sync sends only the action it recorded, never one queued since.
-        let expect = only.and_then(|t| t.publishes.get(&layer)).copied();
         match shared.prepare_publish(layer, expect)? {
-            Prepared::Send { item, was_sent } => {
+            Prepared::Send { item, was_sent, .. } => {
                 match shared.publish(&*route.node, layer, &item, was_sent) {
                     Ok(PublishSent::InFlight | PublishSent::Waiting) => {}
                     Ok(_) => pass.progressed = true,
