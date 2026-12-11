@@ -62,3 +62,40 @@ fn build_uses_source_cargo_config_instead_of_caller_config() {
     assert!(binary.status.success());
     assert_eq!(String::from_utf8(binary.stdout).unwrap().trim(), "source");
 }
+
+#[test]
+fn a_workspace_member_outside_the_source_tree_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = if cfg!(windows) {
+        "C:/elsewhere"
+    } else {
+        "/elsewhere"
+    };
+    for member in [
+        "../elsewhere",
+        "crates/../../elsewhere",
+        outside,
+        "crates/*",
+        "",
+    ] {
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(
+            source.join("Cargo.toml"),
+            format!("[workspace]\nmembers = ['.', '{member}']\n"),
+        )
+        .unwrap();
+        let error = build::source_files(&source).err();
+        assert!(error.is_some(), "{member:?} was accepted");
+    }
+    // A plain member folder is listed with its manifest.
+    let source = temp.path().join("source");
+    fs::create_dir_all(source.join("crates/a/src")).unwrap();
+    fs::write(
+        source.join("Cargo.toml"),
+        "[workspace]\nmembers = ['.', 'crates/a']\n",
+    )
+    .unwrap();
+    let files = build::source_files(&source).unwrap();
+    assert!(files.contains(&"crates/a/Cargo.toml".to_string()));
+}
