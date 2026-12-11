@@ -11,13 +11,15 @@ use std::{
 };
 
 use javelin_layer::Runtime;
-use javelin_machine::{Change, Machine, MemoryContent, RepoName};
+use javelin_machine::{Change, Machine, MemoryContent, RepoName, Tier};
 use javelin_model::{ErrorCode, Mode, RepoPath};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const REPO: &str = "demo";
 
 pub struct Root {
+    /// The top-level names of the base, sorted.
+    pub tops: Vec<String>,
     pub dir: tempfile::TempDir,
     pub root: PathBuf,
     /// The HOME every run gets: hooks install writes only here, never in the real home.
@@ -68,7 +70,51 @@ impl Root {
             .bases()
             .build(1, &changes, &content, &mut trash)
             .unwrap();
-        Self { dir, root, home }
+        let mut tops: Vec<String> = files
+            .iter()
+            .map(|(path, _)| path.split('/').next().unwrap_or(path).to_owned())
+            .collect();
+        tops.sort();
+        tops.dedup();
+        Self {
+            tops,
+            dir,
+            root,
+            home,
+        }
+    }
+
+    /// True where the volume clones. Elsewhere (ext4, tmpfs) a full Layer is refused by
+    /// design and Layers are sparse only.
+    pub fn clones(&self) -> bool {
+        self.machine().volume().tier() == Tier::Clone
+    }
+
+    /// `layer create` for the whole base in the shape this volume allows: a full Layer where
+    /// it clones, the sparse scope naming every top-level entry of the base elsewhere.
+    pub fn create(&self, extra: &[&str]) -> Run {
+        let mut args = vec!["layer", "create"];
+        args.extend_from_slice(extra);
+        if !self.clones() {
+            for top in &self.tops {
+                args.extend_from_slice(&["--scope", top]);
+            }
+        }
+        self.run(&args)
+    }
+
+    /// The `scope` [`Root::create`] reports.
+    pub fn whole_scope(&self) -> Value {
+        if self.clones() {
+            json!("full")
+        } else {
+            json!({"sparse": self.tops})
+        }
+    }
+
+    /// The `shape` status reports for a Layer [`Root::create`] made.
+    pub fn whole_shape(&self) -> &'static str {
+        if self.clones() { "full" } else { "sparse" }
     }
 
     pub fn machine(&self) -> Machine {
@@ -153,9 +199,9 @@ impl Root {
         }
     }
 
-    /// Creates a materialized full Layer; returns its ID and folder.
+    /// Creates a materialized Layer holding the whole base; returns its ID and folder.
     pub fn layer(&self) -> (String, PathBuf) {
-        let run = self.run(&["layer", "create"]);
+        let run = self.create(&[]);
         let result = run.result();
         (
             result["layer"].as_str().unwrap().to_owned(),
