@@ -5,3 +5,11 @@
 //!
 //! This crate owns the on-disk layout. The other local-core crates take explicit folders, so
 //! only this one decides where they are.
+
+pub mod hibernate;
+pub mod procs;
+pub mod scope;
+pub mod trash;
+
+#[cfg(test)]
+mod testkit;
