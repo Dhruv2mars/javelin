@@ -12,5 +12,5 @@ pub mod procs;
 pub mod scope;
 pub mod trash;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod testkit;

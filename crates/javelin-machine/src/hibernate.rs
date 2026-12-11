@@ -896,5 +896,6 @@ fn recover_locked(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recove
     Ok(Some(recovered))
 }
 
-#[cfg(test)]
+// The scenarios need the anchored operations; [`crate::at`] tests the refusal elsewhere.
+#[cfg(all(test, unix))]
 mod tests;
