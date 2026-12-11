@@ -56,7 +56,10 @@ use crate::{
     tree::tree,
 };
 
-const OPEN: &str = "open";
+/// A live Layer's open mark in its control folder: the boot it was opened in. A mark from
+/// another boot is an unclean start.
+pub const OPEN_MARK: &str = "open";
+const OPEN: &str = OPEN_MARK;
 const INTENT: &str = "recovery.json";
 const REPORT: &str = "recovery-report.json";
 const RESEND: &str = "resend";
@@ -65,7 +68,8 @@ const RESEND: &str = "resend";
 pub const RECOVERED: &str = "recovered";
 const NODE_KEPT: &str = "node";
 const TEMP_SUFFIX: &str = ".javelin-recover";
-const MACHINE_MARK: &str = "recovered";
+/// In the machine folder: the boot whose recovery pass has run.
+pub const MACHINE_MARK: &str = "recovered";
 const MACHINE_LOCK: &str = "recovery.lock";
 
 fn boot() -> &'static str {
@@ -129,7 +133,12 @@ pub(crate) fn mark_open(paths: &LayerPaths) -> io::Result<()> {
     let path = paths.control_dir().join(OPEN);
     match fs::read_to_string(&path) {
         Ok(text) if text.trim() == boot() => Ok(()),
-        _ => {
+        Ok(_) => {
+            // Replacing an earlier boot's mark: whatever a power cut leaves of this write (the
+            // old mark, or a torn new one) still reads as unclean, so no flush is needed.
+            write_atomic(&path, boot().as_bytes(), false)
+        }
+        Err(_) => {
             fs::create_dir_all(paths.control_dir())?;
             write_atomic(&path, boot().as_bytes(), true)
         }
@@ -178,9 +187,12 @@ impl Intent {
         }
     }
 
+    /// Not flushed: it only has to outlive a killed process. A power cut during recovery
+    /// starts a new boot, whose recovery starts again (with that boot's start time); a torn
+    /// or stale intent is read as none.
     fn write(&self, paths: &LayerPaths) -> io::Result<()> {
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-        write_atomic(&Self::path(paths), &bytes, true)
+        write_atomic(&Self::path(paths), &bytes, false)
     }
 
     fn start() -> io::Result<Self> {
@@ -604,8 +616,8 @@ impl Runtime {
             return Ok(());
         }
         let mut intent = match Intent::read(paths)? {
-            Some(intent) => intent,
-            None => {
+            Some(intent) if intent.boot == boot() => intent,
+            _ => {
                 let intent = Intent::start()?;
                 intent.write(paths)?;
                 intent
@@ -679,8 +691,9 @@ impl Runtime {
             }
             mark_open(paths)?;
         }
+        // Not flushed: an intent a power cut brings back only runs the (idempotent) recovery
+        // again on the next boot.
         remove_if_present(&Intent::path(paths))?;
-        flush_dir(&paths.control_dir())?;
         Ok(Some(report))
     }
 
@@ -786,7 +799,6 @@ impl Runtime {
                         if !logged
                             && let Some(found) = index.get(&path)
                             && found.known == Known::Base
-                            && found.trusted
                             && found.stat == Some(stat)
                             && mode == want.mode
                         {
@@ -993,6 +1005,36 @@ fn repos(machine: &Machine) -> io::Result<Vec<RepoName>> {
     Ok(out)
 }
 
+/// Runs `f` on every item on a few threads, and returns the results in the items' order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let result = f(item);
+                    done.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((i, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 /// True when this boot's full recovery pass already ran: the cheap check a command or the
 /// sender makes first.
 pub fn recovered_this_boot(machine: &Machine) -> bool {
@@ -1035,16 +1077,30 @@ pub fn recover_machine(
         let records = runtime.repo.layers()?;
         runtimes.push((runtime, records));
     }
+    // Each Layer's steps are its own (its own save lock, log and folder), so they run on a few
+    // threads at once; the order between steps is kept.
+    let all: Vec<(&Runtime, &LayerRecord)> = runtimes
+        .iter()
+        .flat_map(|(runtime, records)| records.iter().map(move |record| (runtime, record)))
+        .collect();
     // 1. Logs.
-    let mut unclean_layers = Vec::new();
-    for (runtime, records) in &runtimes {
-        for record in records {
-            let paths = runtime.paths(&record.id);
-            if !unclean(&paths)? {
-                continue;
+    let logged = in_parallel(&all, |(runtime, record)| -> Result<Option<LayerId>> {
+        let paths = runtime.paths(&record.id);
+        if !unclean(&paths)? {
+            return Ok(None);
+        }
+        runtime.recover_unclean_log(&paths)?;
+        Ok(Some(record.id))
+    });
+    let mut unclean_layers = HashSet::new();
+    for ((_, record), result) in all.iter().zip(logged) {
+        match result {
+            Ok(Some(id)) => {
+                unclean_layers.insert(id);
             }
-            unclean_layers.push(record.id);
-            if let Err(error) = runtime.recover_unclean_log(&paths) {
+            Ok(None) => {}
+            Err(error) => {
+                unclean_layers.insert(record.id);
                 out.failed.push((record.id, error.to_string()));
             }
         }
@@ -1068,24 +1124,29 @@ pub fn recover_machine(
     }
     kill::point("recover:publishes");
     // 4 and 5. Records and intents, each unclean Layer's folder, then pending checkpoints.
-    for (runtime, records) in &runtimes {
-        for record in records {
-            match runtime.enter(&record.id) {
-                Ok(ctx) => {
-                    if unclean_layers.contains(&record.id)
-                        && let Some(report) = last_recovery(&ctx.paths)?
-                    {
-                        out.layers.push(report);
-                    }
-                    if ctx.record.state == LayerState::Live && needs_finisher(&ctx.dirs.control)? {
-                        match runtime.checkpoint(&record.id, None) {
-                            Ok(_) => out.checkpoints_finished += 1,
-                            Err(error) => out.failed.push((record.id, error.to_string())),
-                        }
-                    }
-                }
-                Err(error) => out.failed.push((record.id, error.to_string())),
+    let entered = in_parallel(
+        &all,
+        |(runtime, record)| -> Result<(Option<LayerRecovery>, bool)> {
+            let ctx = runtime.enter(&record.id)?;
+            let report = if unclean_layers.contains(&record.id) {
+                last_recovery(&ctx.paths)?
+            } else {
+                None
+            };
+            let finish = ctx.record.state == LayerState::Live && needs_finisher(&ctx.dirs.control)?;
+            if finish {
+                runtime.checkpoint(&record.id, None)?;
             }
+            Ok((report, finish))
+        },
+    );
+    for ((_, record), result) in all.iter().zip(entered) {
+        match result {
+            Ok((report, finished)) => {
+                out.layers.extend(report);
+                out.checkpoints_finished += usize::from(finished);
+            }
+            Err(error) => out.failed.push((record.id, error.to_string())),
         }
     }
     // 6. Trash and budget (the budget's recount after a restart runs in each repo's recover).
