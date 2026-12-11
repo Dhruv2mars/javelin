@@ -8,7 +8,7 @@ use std::{
 
 use javelin_capture::Checkpoint;
 use javelin_log::{LogReader, PathState};
-use javelin_machine::{LayerState, Scope};
+use javelin_machine::LayerState;
 use javelin_sender::Interactive;
 
 use super::support::*;
@@ -22,7 +22,7 @@ pub fn later() -> SystemTime {
 /// A Layer with a saved change, a repo-ignored log, a default-ignored `.env` and a dependency
 /// tree, checkpointed and on the node: ready to hibernate.
 pub fn idle_layer(fx: &Fixture) -> javelin_model::LayerId {
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     let edited = fx.write(&id, "src/lib.rs", b"pub fn edited() {}\n");
     let rules = fx.write(&id, ".javelinignore", b"*.log\n");
     fx.write(&id, "debug.log", b"ignored by the repo's rules");
@@ -109,7 +109,7 @@ fn hibernate_then_reopen_restores_ignored_and_local_files_and_hands_back_a_stub_
     );
     assert_eq!(snapshot(&fx.folder(&id)), expected);
     let status = fx.runtime.status(&id).unwrap();
-    assert_eq!(status.shape, Shape::Full);
+    assert_eq!(status.shape, fx.whole_shape());
     // The handed-back write is saved.
     let mut reader = LogReader::open(fx.runtime.paths(&id).log_dir()).unwrap();
     let state = reader.state().unwrap();

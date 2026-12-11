@@ -92,7 +92,7 @@ fn complete(runtime: &Runtime, id: &LayerId) -> Position {
 fn a_save_killed_at_any_step_is_recovered_by_the_next_call() {
     for point in ["save:queued", "save:appended", "save:hooked"] {
         let fx = Fixture::new(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         fx.write(&id, "saved.txt", b"must survive");
         kill_at(&fx, &id, "save", point, false);
         let runtime = fx.reopened();
@@ -130,7 +130,7 @@ fn a_checkpoint_killed_at_any_step_is_finished_by_the_next() {
         "checkpoint:returned",
     ] {
         let fx = Fixture::new(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         let at = fx.write(&id, "a.txt", b"edited");
         fx.runtime.hook(&id, &[at]).unwrap();
         fx.write(&id, "unhooked.txt", b"found by the scan");
@@ -188,7 +188,7 @@ fn assert_recovered(
         );
     }
     let status = runtime.status(id).unwrap();
-    assert_eq!(status.shape, crate::Shape::Full, "{point}");
+    assert_eq!(status.shape, fx.whole_shape(), "{point}");
     assert!(status.budget.used <= status.budget.total);
 }
 
