@@ -3,7 +3,7 @@
 //! section 8, "One upload per Layer"; section 9, "The frozen request").
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Mutex},
 };
@@ -13,8 +13,11 @@ use javelin_os::FileLock;
 
 use crate::{
     logs::LayerLogs,
-    node::{Appended, Batch, Chunk, LayerFrames, Node, NodeError, PublishOutcome},
-    queue::{ItemName, ParkReason, QueueFolder, Why},
+    node::{
+        Appended, Batch, BatchResult, Chunk, LOG_BEHIND, LayerFrames, Node, NodeError,
+        PublishOutcome,
+    },
+    queue::{ItemName, ParkReason, PublishItem, QueueFolder, Why},
 };
 
 #[derive(Debug)]
@@ -45,17 +48,27 @@ impl SendError {
 pub(crate) enum PublishSent {
     Published,
     Conflict,
+    /// The node has it and hasn't decided: ask again later, with backoff.
     InFlight,
+    /// The node holds less of the log than the request names: not yet, never a refusal.
+    Waiting,
     Refused,
+    /// The queue no longer holds the request that was sent.
     Gone,
 }
 
-/// Whether a queued Publish can go: only once its Layer's log is on the node through the
-/// request's checkpoint.
-pub(crate) enum Ready {
-    Now,
+/// A queued Publish, looked at under its save lock.
+pub(crate) enum Prepared {
+    /// Frozen (just now, or by an earlier drainer): send these exact bytes.
+    Send {
+        item: PublishItem,
+        was_sent: bool,
+    },
+    /// Its log is not on the node through its checkpoint yet.
     Waiting,
     Parked,
+    /// No Publish, or not the one the caller asked for.
+    Gone,
 }
 
 pub(crate) fn new_id() -> io::Result<ActionId> {
@@ -108,8 +121,10 @@ impl Shared {
             .insert(layer);
     }
 
-    fn park(&self, name: ItemName, why: &Why) -> io::Result<()> {
-        self.queue.park(name, why).map(|_| ())
+    /// Parks an item under its Layer's save lock.
+    pub(crate) fn park(&self, name: ItemName, why: &Why) -> io::Result<()> {
+        let lock = FileLock::acquire(&self.logs.save_lock(name.layer()))?;
+        self.queue.park(&lock, name, why).map(|_| ())
     }
 
     /// An expired sign-in parks every item it touched, so the OS job stops waking for them.
@@ -125,10 +140,18 @@ impl Shared {
         SendError::Node(error)
     }
 
-    /// Sends each Layer's log through the tail it has now, in batches of at most `max_batch`
-    /// bytes, recording every acknowledgement as it comes, and removes each fully sent Layer's
-    /// item under its save lock. Returns whether anything moved.
-    pub(crate) fn upload(&self, node: &dyn Node, layers: &[LayerId]) -> Result<bool, SendError> {
+    /// Sends each Layer's log through the tail it has now (or through its bound, when the
+    /// caller gives one), in batches of at most `max_batch` bytes, recording every
+    /// acknowledgement as it comes, and removes each fully sent Layer's item under its save
+    /// lock. A Layer the node refuses outright is parked with the node's reason, alone: a
+    /// refused batch of several Layers is retried one Layer at a time, so the healthy ones
+    /// drain. Returns whether anything moved.
+    pub(crate) fn upload(
+        &self,
+        node: &dyn Node,
+        layers: &[LayerId],
+        bounds: Option<&BTreeMap<LayerId, Position>>,
+    ) -> Result<bool, SendError> {
         let mut progressed = false;
         let mut targets = Vec::new();
         for &layer in layers {
@@ -138,12 +161,15 @@ impl Shared {
                     self.queue.remove(ItemName::Layer(layer))?;
                     progressed = true;
                 }
-                Some(p) => targets.push(Target {
-                    layer,
-                    acked: p.acknowledged,
-                    tail: p.tail,
-                    done: false,
-                }),
+                Some(p) => {
+                    let bound = bounds.and_then(|b| b.get(&layer)).copied();
+                    targets.push(Target {
+                        layer,
+                        acked: p.acknowledged,
+                        tail: bound.map_or(p.tail, |bound| bound.min(p.tail)),
+                        done: false,
+                    });
+                }
             }
         }
         let all: Vec<LayerId> = targets.iter().map(|t| t.layer).collect();
@@ -162,17 +188,25 @@ impl Shared {
                     target.done = true;
                     progressed = true;
                 }
+                Err(NodeError::Refused { code, detail }) => {
+                    self.park_refused(target.layer, &code, detail)?;
+                    target.done = true;
+                    progressed = true;
+                }
                 Err(error) => return Err(self.on_node_error(error, &all)),
             }
         }
+        // After a refused batch of several Layers, one Layer per batch finds the refused one.
+        let mut alone = false;
         loop {
             let mut budget = self.max_batch;
             let mut parts = Vec::new();
             for target in targets.iter().filter(|t| !t.done && t.acked < t.tail) {
-                if budget == 0 {
+                if budget == 0 || (alone && !parts.is_empty()) {
                     break;
                 }
-                let frames = self.logs.read_frames(target.layer, target.acked, budget)?;
+                let mut frames = self.logs.read_frames(target.layer, target.acked, budget)?;
+                frames.retain(|frame| frame.position <= target.tail);
                 let size: usize = frames.iter().map(|f| f.bytes.len()).sum();
                 if frames.is_empty() || (!parts.is_empty() && size > budget) {
                     continue;
@@ -187,18 +221,27 @@ impl Shared {
             if parts.is_empty() {
                 break;
             }
-            self.send_chunks(node, &parts).map_err(|e| match e {
-                SendError::Node(error) => self.on_node_error(error, &all),
-                other => other,
-            })?;
             let batch = Batch {
                 id: new_id()?,
                 device: self.device,
                 layers: parts,
             };
-            let result = node
-                .upload_batch(&batch)
-                .map_err(|error| self.on_node_error(error, &all))?;
+            let result = match self.send(node, &batch) {
+                Ok(result) => result,
+                Err(SendError::Node(NodeError::Refused { code, detail })) => {
+                    if let [part] = batch.layers.as_slice() {
+                        self.park_refused(part.layer, &code, detail)?;
+                        if let Some(target) = targets.iter_mut().find(|t| t.layer == part.layer) {
+                            target.done = true;
+                        }
+                        progressed = true;
+                    }
+                    alone = true;
+                    continue;
+                }
+                Err(SendError::Node(error)) => return Err(self.on_node_error(error, &all)),
+                Err(error) => return Err(error),
+            };
             for part in &batch.layers {
                 let sent_through = Position(part.expected.get() + part.frames.len() as u64);
                 let outcome = result
@@ -250,6 +293,18 @@ impl Shared {
         Ok(progressed)
     }
 
+    /// One batch: the chunks it names that the node lacks, then the batch itself.
+    fn send(&self, node: &dyn Node, batch: &Batch) -> Result<BatchResult, SendError> {
+        self.send_chunks(node, &batch.layers)?;
+        Ok(node.upload_batch(batch)?)
+    }
+
+    /// The node refused a Layer's records outright: parked with its reason, never retried.
+    fn park_refused(&self, layer: LayerId, code: &str, detail: String) -> io::Result<()> {
+        let why = Why::new(ParkReason::Refused, code, detail);
+        self.park(ItemName::Layer(layer), &why)
+    }
+
     /// Chunks the batch names that the node lacks go first, straight to its storage.
     fn send_chunks(&self, node: &dyn Node, parts: &[LayerFrames]) -> Result<(), SendError> {
         let named: BTreeSet<ContentId> = parts
@@ -297,70 +352,106 @@ impl Shared {
         }
     }
 
-    pub(crate) fn publish_ready(&self, layer: LayerId, checkpoint: Position) -> io::Result<Ready> {
-        let Some(positions) = self.logs.positions(layer)? else {
+    /// The one step that decides what a drainer sends, under the Layer's save lock: read the
+    /// queued Publish, check its checkpoint against what the node acknowledged, and freeze
+    /// exactly those bytes, so no replacement can slip in between the check and the freeze.
+    /// `expect` limits it to one action (an interactive sync sends only what it recorded).
+    pub(crate) fn prepare_publish(
+        &self,
+        layer: LayerId,
+        expect: Option<ActionId>,
+    ) -> io::Result<Prepared> {
+        let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+        let name = ItemName::Publish(layer);
+        let Some(item) = self.queue.read_publish(layer)? else {
+            return Ok(Prepared::Gone);
+        };
+        let Ok(request) = item.request.request() else {
             let why = Why::new(
                 ParkReason::Refused,
-                ErrorCode::NotFound.as_str(),
-                "the Layer is gone",
+                ErrorCode::Corrupt.as_str(),
+                "the queued Publish does not decode",
             );
-            self.park(ItemName::Publish(layer), &why)?;
-            return Ok(Ready::Parked);
+            self.queue.park(&lock, name, &why)?;
+            return Ok(Prepared::Parked);
         };
-        if positions.acknowledged >= checkpoint {
-            return Ok(Ready::Now);
+        if expect.is_some_and(|action| action != request.action) {
+            return Ok(Prepared::Gone);
         }
-        if let Some(parked) = self.queue.parked_why(ItemName::Layer(layer))? {
-            let mut why = parked.clone();
-            why.detail = format!(
-                "waits on its Layer's log, which is parked: {}",
-                parked.detail
-            );
-            self.park(ItemName::Publish(layer), &why)?;
-            return Ok(Ready::Parked);
+        match self.logs.positions(layer)? {
+            Some(p) if p.acknowledged >= request.checkpoint => {}
+            // A sent request is only ever resolved, never parked by a readiness check.
+            None if item.sent => {}
+            None => {
+                let why = Why::new(
+                    ParkReason::Refused,
+                    ErrorCode::NotFound.as_str(),
+                    "the Layer is gone",
+                );
+                self.queue.park(&lock, name, &why)?;
+                return Ok(Prepared::Parked);
+            }
+            Some(_) => {
+                if let Some(parked) = self.queue.parked_why(ItemName::Layer(layer))? {
+                    if item.sent {
+                        return self.freeze(&lock, layer);
+                    }
+                    let mut why = parked.clone();
+                    why.detail = format!(
+                        "waits on its Layer's log, which is parked: {}",
+                        parked.detail
+                    );
+                    self.queue.park(&lock, name, &why)?;
+                    return Ok(Prepared::Parked);
+                }
+                // The log must go first; its item may have been lost in a crash.
+                self.queue.ensure_layer_item(&lock, layer)?;
+                return Ok(Prepared::Waiting);
+            }
         }
-        if !self.queue.contains(ItemName::Layer(layer)) {
-            // The log must go first; its item may have been lost in a crash.
-            let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
-            self.queue.ensure_layer_item(&lock, layer)?;
-        }
-        Ok(Ready::Waiting)
+        self.freeze(&lock, layer)
     }
 
-    /// Sends one queued Publish exactly as frozen. Before its first send the "sent" mark is
-    /// set and flushed under the save lock; a request already sent (by a killed process) is
-    /// first resolved by its action ID, and replayed unchanged only if the node never got it.
+    fn freeze(&self, lock: &FileLock, layer: LayerId) -> io::Result<Prepared> {
+        Ok(match self.queue.mark_sent(lock, layer)? {
+            Some((item, was_sent)) => Prepared::Send { item, was_sent },
+            None => Prepared::Gone,
+        })
+    }
+
+    /// Sends one frozen Publish from `prepare_publish`. A request already sent (by a killed
+    /// process or another drainer) is first resolved by its action ID, and replayed unchanged
+    /// only if the node never got it. Its outcome removes or parks the item only while the
+    /// queue still holds this exact request, so a late answer never touches a newer one.
     pub(crate) fn publish(
         &self,
         node: &dyn Node,
         layer: LayerId,
+        item: &PublishItem,
+        was_sent: bool,
     ) -> Result<PublishSent, SendError> {
-        let (item, was_sent) = {
-            let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
-            match self.queue.mark_sent(&lock, layer)? {
-                Some(found) => found,
-                None => return Ok(PublishSent::Gone),
-            }
-        };
-        let name = ItemName::Publish(layer);
+        let request = item
+            .request
+            .request()
+            .map_err(|e| NodeError::refused(ErrorCode::Corrupt.as_str(), e))?;
         let outcome = (|| {
-            if was_sent
-                && let Some(outcome) = node.resolve(
-                    item.request
-                        .request()
-                        .map_err(|e| NodeError::refused(ErrorCode::Corrupt.as_str(), e))?
-                        .action,
-                )?
-            {
+            if was_sent && let Some(outcome) = node.resolve(request.action)? {
                 return Ok(outcome);
             }
             node.publish(self.device, &item.request)
         })();
+        let frozen = &item.request;
+        let settle = |why: Option<Why>| -> io::Result<bool> {
+            let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+            match why {
+                None => self.queue.remove_publish_if(&lock, layer, frozen),
+                Some(why) => self.queue.park_publish_if(&lock, layer, frozen, &why),
+            }
+        };
+        let settled = |done: bool, sent: PublishSent| if done { sent } else { PublishSent::Gone };
         match outcome {
             Ok(PublishOutcome::Published { .. }) => {
-                let _lock = FileLock::acquire(&self.logs.save_lock(layer))?;
-                self.queue.remove(name)?;
-                Ok(PublishSent::Published)
+                Ok(settled(settle(None)?, PublishSent::Published))
             }
             Ok(PublishOutcome::Conflict { paths }) => {
                 let mut why = Why::new(
@@ -369,20 +460,104 @@ impl Shared {
                     "Publish conflicts",
                 );
                 why.conflicts = paths;
-                self.park(name, &why)?;
-                Ok(PublishSent::Conflict)
+                Ok(settled(settle(Some(why))?, PublishSent::Conflict))
             }
             Ok(PublishOutcome::InFlight) => Ok(PublishSent::InFlight),
             Err(NodeError::Unauthorized(detail)) => {
                 let why = Why::new(ParkReason::Unauthorized, "unauthorized", detail.clone());
-                self.park(name, &why)?;
+                settle(Some(why))?;
                 Err(SendError::Node(NodeError::Unauthorized(detail)))
             }
+            Err(NodeError::Refused { code, .. })
+                if code == LOG_BEHIND
+                    && self
+                        .logs
+                        .positions(layer)?
+                        .is_some_and(|p| p.acknowledged < request.checkpoint) =>
+            {
+                // The log simply hasn't arrived: send it, then this request again.
+                let lock = FileLock::acquire(&self.logs.save_lock(layer))?;
+                self.queue.ensure_layer_item(&lock, layer)?;
+                Ok(PublishSent::Waiting)
+            }
             Err(NodeError::Refused { code, detail }) => {
-                self.park(name, &Why::new(ParkReason::Refused, &code, detail))?;
-                Ok(PublishSent::Refused)
+                let why = Why::new(ParkReason::Refused, &code, detail);
+                Ok(settled(settle(Some(why))?, PublishSent::Refused))
             }
             Err(error) => Err(SendError::Node(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        fake::{FolderLogs, Record},
+        mock::MockNode,
+        node::PublishRequest,
+    };
+
+    /// A queued Publish frozen at a checkpoint the node has not acknowledged, as an
+    /// acknowledgement lost to a power cut leaves it.
+    fn frozen_ahead_of_its_log() -> (tempfile::TempDir, Shared, MockNode, LayerId) {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Arc::new(FolderLogs::new(dir.path().join("logs")).unwrap());
+        let queue = QueueFolder::new(dir.path().join("queue"), dir.path().join("unsendable"));
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let checkpoint = logs
+            .save(&queue, layer, &Record::payload(b"checkpoint"))
+            .unwrap()
+            .position;
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        let request = PublishRequest {
+            action: ActionId::generate().unwrap(),
+            layer,
+            observed_base: 0,
+            checkpoint,
+            changes: Vec::new(),
+        };
+        queue.queue_publish(&lock, &request).unwrap();
+        queue.mark_sent(&lock, layer).unwrap();
+        drop(lock);
+        let device = DeviceId::generate().unwrap();
+        let shared = Shared::new(queue, logs, device, 1 << 20);
+        let node = MockNode::in_memory();
+        node.register_layer(ActionId::generate().unwrap(), device, layer)
+            .unwrap();
+        (dir, shared, node, layer)
+    }
+
+    #[test]
+    fn a_frozen_publish_waits_for_its_log_before_it_is_sent_again() {
+        let (_dir, shared, _node, layer) = frozen_ahead_of_its_log();
+        shared.queue.remove(ItemName::Layer(layer)).unwrap();
+        assert!(matches!(
+            shared.prepare_publish(layer, None).unwrap(),
+            Prepared::Waiting
+        ));
+        assert!(shared.queue.contains(ItemName::Layer(layer)));
+        assert!(shared.queue.parked().unwrap().is_empty());
+    }
+
+    #[test]
+    fn log_behind_for_a_log_not_yet_sent_is_not_yet_never_a_parking() {
+        let (_dir, shared, node, layer) = frozen_ahead_of_its_log();
+        let item = shared.queue.read_publish(layer).unwrap().unwrap();
+        assert_eq!(
+            shared.publish(&node, layer, &item, true).unwrap(),
+            PublishSent::Waiting
+        );
+        assert!(shared.queue.parked().unwrap().is_empty());
+        assert_eq!(shared.queue.read_publish(layer).unwrap(), Some(item));
+        // Once the log is there, the same request goes.
+        assert!(shared.upload(&node, &[layer], None).unwrap());
+        let item = shared.queue.read_publish(layer).unwrap().unwrap();
+        assert_eq!(
+            shared.publish(&node, layer, &item, true).unwrap(),
+            PublishSent::Published
+        );
+        assert!(shared.queue.is_empty().unwrap());
     }
 }

@@ -15,7 +15,7 @@ use javelin_model::{ActionId, ErrorCode, LayerId, Position};
 use javelin_os::FileLock;
 
 use crate::{
-    drain::{PublishSent, Ready, SendError, Shared},
+    drain::{Prepared, PublishSent, SendError, Shared},
     node::{Node, NodeError},
     queue::{ItemName, ParkReason, Why},
     sender::{Parts, Settings},
@@ -51,8 +51,27 @@ struct Targets {
     publishes: BTreeMap<LayerId, ActionId>,
 }
 
+/// Each recorded Layer's bound for this pass: its position at start, or further to the
+/// checkpoint of the recorded Publish if the agent moved that unsent request since.
+fn bounds(shared: &Shared, targets: &Targets) -> io::Result<BTreeMap<LayerId, Position>> {
+    let mut bounds = targets.layers.clone();
+    for (&layer, &action) in &targets.publishes {
+        if let Some(request) = shared
+            .queue
+            .read_publish(layer)?
+            .and_then(|item| item.request.request().ok())
+            .filter(|request| request.action == action)
+        {
+            let bound = bounds.entry(layer).or_insert(request.checkpoint);
+            *bound = (*bound).max(request.checkpoint);
+        }
+    }
+    Ok(bounds)
+}
+
 fn drain_pass(shared: &Shared, parts: &Parts, only: Option<&Targets>) -> io::Result<Pass> {
     let mut pass = Pass::default();
+    let bounds = only.map(|targets| bounds(shared, targets)).transpose()?;
     let items = shared.queue.list()?;
     let mut by_repo: BTreeMap<String, (Arc<dyn Node>, Vec<LayerId>)> = BTreeMap::new();
     for item in &items.layers {
@@ -71,14 +90,14 @@ fn drain_pass(shared: &Shared, parts: &Parts, only: Option<&Targets>) -> io::Res
                     "no_route",
                     "no node is known for this Layer",
                 );
-                shared.queue.park(ItemName::Layer(item.layer), &why)?;
+                shared.park(ItemName::Layer(item.layer), &why)?;
                 pass.progressed = true;
             }
         }
     }
     let mut offline = BTreeSet::new();
     for (repo, (node, layers)) in by_repo {
-        match shared.upload(&*node, &layers) {
+        match shared.upload(&*node, &layers, bounds.as_ref()) {
             Ok(moved) => pass.progressed |= moved,
             Err(error) => absorb(error, &repo, &mut pass, &mut offline)?,
         }
@@ -93,34 +112,25 @@ fn drain_pass(shared: &Shared, parts: &Parts, only: Option<&Targets>) -> io::Res
                 "no_route",
                 "no node is known for this Layer",
             );
-            shared.queue.park(ItemName::Publish(layer), &why)?;
+            shared.park(ItemName::Publish(layer), &why)?;
             pass.progressed = true;
             continue;
         };
         if offline.contains(&route.repo) {
             continue;
         }
-        let Some(item) = shared.queue.read_publish(layer)? else {
-            continue;
-        };
-        let Ok(request) = item.request.request() else {
-            let why = Why::new(
-                ParkReason::Refused,
-                ErrorCode::Corrupt.as_str(),
-                "the queued Publish does not decode",
-            );
-            shared.queue.park(ItemName::Publish(layer), &why)?;
-            pass.progressed = true;
-            continue;
-        };
-        match shared.publish_ready(layer, request.checkpoint)? {
-            Ready::Now => match shared.publish(&*route.node, layer) {
-                Ok(PublishSent::InFlight) => {}
-                Ok(_) => pass.progressed = true,
-                Err(error) => absorb(error, &route.repo, &mut pass, &mut offline)?,
-            },
-            Ready::Waiting => {}
-            Ready::Parked => pass.progressed = true,
+        // An interactive sync sends only the action it recorded, never one queued since.
+        let expect = only.and_then(|t| t.publishes.get(&layer)).copied();
+        match shared.prepare_publish(layer, expect)? {
+            Prepared::Send { item, was_sent } => {
+                match shared.publish(&*route.node, layer, &item, was_sent) {
+                    Ok(PublishSent::InFlight | PublishSent::Waiting) => {}
+                    Ok(_) => pass.progressed = true,
+                    Err(error) => absorb(error, &route.repo, &mut pass, &mut offline)?,
+                }
+            }
+            Prepared::Waiting | Prepared::Gone => {}
+            Prepared::Parked => pass.progressed = true,
         }
     }
     Ok(pass)
@@ -139,7 +149,8 @@ fn absorb(
         }
         // Parked on the way; that is progress for the queue folder.
         SendError::Node(NodeError::Unauthorized(_)) => pass.progressed = true,
-        // The node answered and refused: retried with backoff, never spun on.
+        // The node answered and refused something not tied to one item (a refused item is
+        // parked on the way): retried with backoff, never spun on.
         SendError::Node(NodeError::Refused { .. }) => {}
         SendError::Io(error) => return Err(error),
     }
@@ -199,11 +210,12 @@ impl Interactive {
 fn remaining(shared: &Shared, targets: &Targets) -> io::Result<usize> {
     let mut count = 0;
     for (&layer, &through) in &targets.layers {
+        // A Layer still to register (created, nothing saved, never acknowledged) counts too.
         if shared.queue.contains(ItemName::Layer(layer))
-            && shared
-                .logs
-                .positions(layer)?
-                .is_some_and(|p| p.acknowledged < through)
+            && shared.logs.positions(layer)?.is_some_and(|p| {
+                p.acknowledged < through
+                    || (p.acknowledged == Position::ZERO && !shared.is_registered(layer))
+            })
         {
             count += 1;
         }
@@ -220,7 +232,8 @@ fn remaining(shared: &Shared, targets: &Targets) -> io::Result<usize> {
 }
 
 /// `javelin sync` run by hand: records each Layer's log position and each queued Publish's
-/// action ID now, and waits only for those. It does not wait for a running sender; the two
+/// action ID now, and waits only for those: the recorded positions bound what it sends, and it
+/// sends no Publish but the actions it recorded. It does not wait for a running sender; the two
 /// overlapping is safe.
 pub fn sync_interactive(parts: &Parts, settings: &Settings) -> io::Result<Interactive> {
     let shared = parts.shared(settings);

@@ -352,7 +352,7 @@ fn settle_and_check(
     recover(&layout.paths, &layout.trash).unwrap();
     let report = layout.drain();
     assert!(report.unrecorded.is_empty(), "{point}: {report:?}");
-    if is_stub(&layout.paths.folder) {
+    if Spot::of(&layout.paths.folder).unwrap().is_stub().unwrap() {
         let outcome = reopen(&layout.paths, &layout.trash, &mut rebuild_from(tracked)).unwrap();
         assert!(
             matches!(outcome, ReopenOutcome::Reopened(_)),
@@ -386,6 +386,7 @@ fn settle_and_check(
 fn a_hibernation_killed_at_any_step_loses_no_file() {
     for point in [
         "hibernate:intent",
+        "hibernate:aside",
         "hibernate:stub",
         "hibernate:swapped",
         "hibernate:scanned",
@@ -417,6 +418,7 @@ fn a_hibernation_killed_at_any_step_loses_no_file() {
 fn a_reopen_killed_at_any_step_loses_no_file_and_keeps_stub_writes() {
     for point in [
         "reopen:rebuilt",
+        "stub:unmarked",
         "reopen:put-back#1",
         "reopen:put-back#3",
         "reopen:restored",
@@ -452,4 +454,111 @@ fn a_reopen_killed_at_any_step_loses_no_file_and_keeps_stub_writes() {
             point,
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_aborted_hibernation_killed_while_it_swaps_back_keeps_what_tools_wrote() {
+    for point in [
+        "hibernate:scanned",
+        "hibernate:swapped-back",
+        "stub:unmarked",
+    ] {
+        let (_dir, layout, all, tracked) = fresh();
+        assert!(
+            crate::testkit::run_killed(
+                "hibernate-saves",
+                layout.paths.folder.parent().unwrap().parent().unwrap(),
+                point
+            ),
+            "{point}"
+        );
+        settle_and_check(
+            &layout,
+            &all,
+            &tracked,
+            &[("during.txt", "written during the scan")],
+            point,
+        );
+    }
+}
+
+/// Hibernates, then has a late writer change a tracked file in the trash item, so the byte
+/// check fails on it.
+fn hibernated_with_a_late_write(layout: &Layout, tracked: &BTreeMap<String, String>) -> String {
+    let outcome = hibernate(
+        &layout.paths,
+        &layout.trash,
+        &Rules::default(),
+        &mut quiet(tracked),
+        POLICY,
+    )
+    .unwrap();
+    let Outcome::Hibernated { item, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    let path = tracked.keys().next().unwrap().clone();
+    let late = layout.trash.dir().join(item.to_string()).join(&path);
+    crate::trash::freeze::unfreeze(late.parent().unwrap()).unwrap();
+    crate::trash::freeze::unfreeze(&late).unwrap();
+    let mut permissions = fs::metadata(&late).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&late, permissions).unwrap();
+    fs::write(&late, "written late").unwrap();
+    path
+}
+
+#[test]
+fn a_late_write_to_a_reopened_layer_goes_back_beside_the_rebuilt_file() {
+    let (_dir, layout, _all, tracked) = fresh();
+    let path = hibernated_with_a_late_write(&layout, &tracked);
+    reopen(&layout.paths, &layout.trash, &mut rebuild_from(&tracked)).unwrap();
+    let report = layout.drain();
+    assert_eq!(report.stashed.len(), 1, "{report:?}");
+    let got = tree(&layout.paths.folder);
+    assert_eq!(got[&path], tracked[&path]);
+    let parent = std::path::Path::new(&path).parent().unwrap();
+    let beside: Vec<_> = got
+        .iter()
+        .filter(|(p, c)| *p != &path && c.as_str() == "written late")
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(beside.len(), 1, "{got:?}");
+    assert_eq!(std::path::Path::new(&beside[0]).parent().unwrap(), parent);
+    assert!(
+        tree(&layout.paths.stash)
+            .values()
+            .all(|c| c != "written late")
+    );
+}
+
+#[test]
+fn a_late_write_to_a_layer_still_hibernated_goes_to_the_stash() {
+    let (_dir, layout, _all, tracked) = fresh();
+    let path = hibernated_with_a_late_write(&layout, &tracked);
+    layout.drain();
+    assert_eq!(
+        tree(&layout.paths.stash).get(&path).map(String::as_str),
+        Some("written late")
+    );
+    assert!(marker_only(&layout));
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+#[test]
+fn where_there_is_no_atomic_exchange_hibernation_refuses_before_any_change() {
+    let (_dir, layout, all, tracked) = fresh();
+    let error = hibernate(
+        &layout.paths,
+        &layout.trash,
+        &Rules::default(),
+        &mut quiet(&tracked),
+        POLICY,
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(tree(&layout.paths.folder), strings(&all));
+    assert!(!layout.paths.aside.exists() && !layout.paths.intent.exists());
+    assert_eq!(fs::read_dir(layout.trash.dir()).unwrap().count(), 0);
 }

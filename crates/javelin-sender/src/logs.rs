@@ -2,7 +2,7 @@ use std::{io, path::PathBuf};
 
 use javelin_model::{ContentId, LayerId, Position};
 
-use crate::node::{CheckpointMark, Frame};
+use crate::node::Frame;
 
 /// A Layer log's two positions the sender works between.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -33,9 +33,6 @@ pub trait LayerLogs: Send + Sync {
 
     /// A chunk a record names, from the machine's content store.
     fn chunk(&self, id: ContentId) -> io::Result<Vec<u8>>;
-
-    /// The checkpoints in the local log, oldest first.
-    fn checkpoints(&self, layer: LayerId) -> io::Result<Vec<CheckpointMark>>;
 
     /// Records that the node holds the log through `through`. Never moves backwards: a
     /// lower position than the one recorded is ignored, so overlapping drainers are safe.

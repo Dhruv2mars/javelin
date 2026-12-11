@@ -9,16 +9,16 @@ use std::{
     time::Duration,
 };
 
-use common::{Machine, harness_device};
+use common::{Machine, harness_device, wait_for};
 use javelin_model::{ActionId, ContentId, DeviceId, ErrorCode, LayerId, Mode, Position, RepoPath};
 use javelin_os::FileLock;
 use javelin_sender::{
-    Batch, BatchResult, Change, CheckpointMark, Chunk, Entry, Error, Frame, FrozenRequest,
-    Interactive, ItemName, LayerFrames, LayerLogs, Node, NodeError, ParkReason, PublishOutcome,
-    PublishRequest, Registered, Seal, SealOutcome, Settings, SuffixOutcome, SuffixUpload, Tail,
+    Batch, BatchResult, Change, Chunk, Entry, Error, Frame, FrozenRequest, Interactive, ItemName,
+    LayerFrames, LayerLogs, Node, NodeError, Nodes, ParkReason, PublishOutcome, PublishRequest,
+    Registered, Route, Settings,
     fake::Record,
-    mock::{Faults, MockNode},
-    resend_offline_suffix, sync_interactive, sync_os_job,
+    mock::{CallKind, Faults, Hold, HoldPoint, MockNode},
+    sync_interactive, sync_os_job,
 };
 
 fn interactive(machine: &Machine, node: &Arc<MockNode>) -> Interactive {
@@ -298,7 +298,7 @@ fn an_expired_sign_in_parks_items_until_signing_in_again() {
     assert!(machine.queue.is_empty().unwrap());
 
     node.set_faults(Faults::default()).unwrap();
-    assert_eq!(machine.queue.restore_unsendable().unwrap(), 1);
+    assert_eq!(machine.queue.restore_unsendable(&*machine.logs).unwrap(), 1);
     assert_eq!(
         sync_os_job(&parts, &Settings::default(), Some(3)).unwrap(),
         0
@@ -501,14 +501,6 @@ impl Node for Recording {
         self.note("chunks");
         self.inner.upload_chunks(call, device, chunks)
     }
-    fn layer_tail(&self, layer: LayerId) -> Result<Tail, NodeError> {
-        self.note("tail");
-        self.inner.layer_tail(layer)
-    }
-    fn checkpoints(&self, layer: LayerId) -> Result<Vec<CheckpointMark>, NodeError> {
-        self.note("checkpoints");
-        self.inner.checkpoints(layer)
-    }
     fn publish(
         &self,
         device: DeviceId,
@@ -520,14 +512,6 @@ impl Node for Recording {
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
         self.note("resolve");
         self.inner.resolve(action)
-    }
-    fn upload_suffix(&self, upload: &SuffixUpload) -> Result<(), NodeError> {
-        self.note("suffix");
-        self.inner.upload_suffix(upload)
-    }
-    fn seal_suffix(&self, seal: &Seal) -> Result<SealOutcome, NodeError> {
-        self.note("seal");
-        self.inner.seal_suffix(seal)
     }
 }
 
@@ -579,67 +563,6 @@ fn interactive_sync_offline_returns_offline_with_the_count_after_one_try() {
 }
 
 #[test]
-fn the_offline_suffix_resend_makes_the_local_log_the_tail() {
-    let machine = Machine::new();
-    let node = MockNode::in_memory();
-    let device = harness_device(&machine.root);
-    let layer = machine.layer();
-    let state = ContentId::of(b"state at 2");
-    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
-    let mut local = vec![
-        machine
-            .logs
-            .append(&lock, layer, &Record::save(b"a"))
-            .unwrap(),
-    ];
-    local.push(
-        machine
-            .logs
-            .append(&lock, layer, &Record::checkpoint(state))
-            .unwrap(),
-    );
-    // The node also holds two records the crash lost locally.
-    let mut held = local.clone();
-    held.push(Frame::new(Position(3), b"lost locally 3".to_vec()));
-    held.push(Frame::new(Position(4), b"lost locally 4".to_vec()));
-    node.upload_batch(&Batch {
-        id: ActionId::generate().unwrap(),
-        device,
-        layers: vec![LayerFrames {
-            layer,
-            expected: Position::ZERO,
-            frames: held,
-        }],
-    })
-    .unwrap();
-    for text in ["after restart 3", "after restart 4", "after restart 5"] {
-        machine
-            .logs
-            .append(&lock, layer, &Record::save(text.as_bytes()))
-            .unwrap();
-    }
-    drop(lock);
-    let outcome = resend_offline_suffix(&node, &*machine.logs, device, layer, 1 << 20).unwrap();
-    assert_eq!(
-        outcome,
-        SuffixOutcome::Sealed {
-            checkpoint: Position(2),
-            tail: Position(5),
-            stashed: 2
-        }
-    );
-    assert_eq!(
-        bytes_of(node.frames(layer).unwrap()),
-        bytes_of(machine.logs.all_frames(layer).unwrap())
-    );
-    assert_eq!(node.stash().unwrap()[0].frames.len(), 2);
-    assert_eq!(
-        machine.logs.positions(layer).unwrap().unwrap().acknowledged,
-        Position(5)
-    );
-}
-
-#[test]
 fn recreated_items_come_back_for_logs_ahead_of_the_node() {
     let machine = Machine::new();
     let node = Arc::new(MockNode::in_memory());
@@ -652,4 +575,304 @@ fn recreated_items_come_back_for_logs_ahead_of_the_node() {
         0
     );
     assert_delivered(&machine, &node, layer);
+}
+
+#[test]
+fn a_late_acknowledgement_never_removes_a_newer_publish() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    queue_publish(&machine, layer, "src/a.rs", "a");
+    let gate_path = machine.root.join("gate");
+    let reached = machine.root.join("reached");
+    let gate = FileLock::acquire(&gate_path).unwrap();
+    node.set_faults(Faults {
+        hold: Some(Hold {
+            call: CallKind::Publish,
+            at: HoldPoint::AfterApply,
+            gate: gate_path,
+            reached: reached.clone(),
+        }),
+        ..Faults::default()
+    })
+    .unwrap();
+    // The first drainer's Publish is applied on the node; its answer is held.
+    let parts = machine.parts(node.clone());
+    let late = std::thread::spawn(move || sync_interactive(&parts, &Settings::default()).unwrap());
+    wait_for("the first drainer's Publish to be applied", || {
+        reached.exists()
+    });
+    // A second drainer resolves it by its action ID and removes it; the agent queues the next.
+    assert!(matches!(
+        interactive(&machine, &node),
+        Interactive::Done { publishes: 1, .. }
+    ));
+    let newer = queue_publish(&machine, layer, "src/b.rs", "b");
+    drop(gate);
+    late.join().unwrap();
+    let item = machine.queue.read_publish(layer).unwrap().unwrap();
+    assert_eq!(item.request.request().unwrap().action, newer.action);
+    assert!(machine.queue.parked().unwrap().is_empty());
+}
+
+/// The fake log, with a hook that runs once when a drainer asks for the save lock while the
+/// Layer's log is fully sent and its Publish unsent: the moment between checking readiness
+/// and freezing.
+struct ReplaceOnFreeze {
+    logs: Arc<javelin_sender::fake::FolderLogs>,
+    queue: javelin_sender::QueueFolder,
+    layer: LayerId,
+    armed: Mutex<bool>,
+}
+
+impl LayerLogs for ReplaceOnFreeze {
+    fn unsent_layers(&self) -> std::io::Result<Vec<LayerId>> {
+        self.logs.unsent_layers()
+    }
+    fn positions(&self, layer: LayerId) -> std::io::Result<Option<javelin_sender::LogPositions>> {
+        self.logs.positions(layer)
+    }
+    fn read_frames(
+        &self,
+        layer: LayerId,
+        after: Position,
+        max_bytes: usize,
+    ) -> std::io::Result<Vec<Frame>> {
+        self.logs.read_frames(layer, after, max_bytes)
+    }
+    fn chunk(&self, id: ContentId) -> std::io::Result<Vec<u8>> {
+        self.logs.chunk(id)
+    }
+    fn record_acknowledged(&self, layer: LayerId, through: Position) -> std::io::Result<()> {
+        self.logs.record_acknowledged(layer, through)
+    }
+    fn save_lock(&self, layer: LayerId) -> std::path::PathBuf {
+        let fire = layer == self.layer
+            && !self.queue.contains(ItemName::Layer(layer))
+            && self
+                .queue
+                .read_publish(layer)
+                .unwrap()
+                .is_some_and(|item| !item.sent)
+            && std::mem::take(&mut *self.armed.lock().unwrap());
+        if fire {
+            // The agent publishes again: a newer snapshot at a checkpoint not yet sent.
+            self.logs
+                .save(&self.queue, layer, &Record::save(b"b"))
+                .unwrap();
+            let checkpoint = self
+                .logs
+                .save(&self.queue, layer, &Record::payload(b"checkpoint"))
+                .unwrap()
+                .position;
+            let lock = FileLock::acquire(&self.logs.save_lock(layer)).unwrap();
+            let request = publish_request(layer, checkpoint, vec![change("src/b.rs", "b")]);
+            self.queue.queue_publish(&lock, &request).unwrap();
+        }
+        self.logs.save_lock(layer)
+    }
+}
+
+#[test]
+fn a_snapshot_replaced_after_a_readiness_check_waits_for_its_own_log() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    queue_publish(&machine, layer, "src/a.rs", "a");
+    let mut parts = machine.parts(node.clone());
+    parts.logs = Arc::new(ReplaceOnFreeze {
+        logs: machine.logs.clone(),
+        queue: machine.queue.clone(),
+        layer,
+        armed: Mutex::new(true),
+    });
+    assert_eq!(
+        sync_os_job(&parts, &Settings::default(), Some(5)).unwrap(),
+        0
+    );
+    assert!(machine.queue.parked().unwrap().is_empty());
+    let versions = node.versions().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].paths, [RepoPath::parse("src/b.rs").unwrap()]);
+    assert_delivered(&machine, &node, layer);
+}
+
+/// Routes every Layer to one node, running a hook on the first lookup: after an interactive
+/// sync recorded what it waits for, before it sends anything.
+struct HookedRoute {
+    route: Route,
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Nodes for HookedRoute {
+    fn route(&self, _layer: LayerId) -> std::io::Result<Option<Route>> {
+        if let Some(hook) = self.hook.lock().unwrap().take() {
+            hook();
+        }
+        Ok(Some(self.route.clone()))
+    }
+}
+
+fn hooked(
+    machine: &Machine,
+    node: &Arc<MockNode>,
+    hook: impl FnOnce() + Send + 'static,
+) -> javelin_sender::Parts {
+    let mut parts = machine.parts(node.clone());
+    parts.nodes = Arc::new(HookedRoute {
+        route: Route {
+            repo: "repo".into(),
+            node: node.clone(),
+        },
+        hook: Mutex::new(Some(Box::new(hook))),
+    });
+    parts
+}
+
+#[test]
+fn interactive_sync_sends_only_the_saves_it_recorded() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    save(&machine, layer, "a");
+    save(&machine, layer, "b");
+    let (logs, queue) = (machine.logs.clone(), machine.queue.clone());
+    let parts = hooked(&machine, &node, move || {
+        logs.save(&queue, layer, &Record::save(b"after start"))
+            .unwrap();
+    });
+    assert_eq!(
+        sync_interactive(&parts, &Settings::default()).unwrap(),
+        Interactive::Done {
+            layers: 1,
+            publishes: 0
+        }
+    );
+    assert_eq!(node.frames(layer).unwrap().len(), 2);
+    assert!(machine.queue.contains(ItemName::Layer(layer)));
+}
+
+#[test]
+fn interactive_sync_never_sends_a_publish_queued_after_it_started() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    let first = queue_publish(&machine, layer, "src/a.rs", "a");
+    let (logs, queue) = (machine.logs.clone(), machine.queue.clone());
+    let later = publish_request(layer, first.checkpoint, vec![change("src/b.rs", "a")]);
+    let queued = later.clone();
+    let parts = hooked(&machine, &node, move || {
+        // Another drainer settled the recorded Publish; the agent queued a new one.
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        queue.remove(ItemName::Publish(layer)).unwrap();
+        queue.queue_publish(&lock, &queued).unwrap();
+    });
+    assert!(matches!(
+        sync_interactive(&parts, &Settings::default()).unwrap(),
+        Interactive::Done { .. }
+    ));
+    assert!(node.versions().unwrap().is_empty());
+    let item = machine.queue.read_publish(layer).unwrap().unwrap();
+    assert_eq!(item.request.request().unwrap().action, later.action);
+    assert!(!item.sent);
+}
+
+/// Refuses, as the node would a damaged frame, every batch that carries one Layer.
+struct RefuseLayer {
+    inner: MockNode,
+    bad: LayerId,
+}
+
+impl Node for RefuseLayer {
+    fn register_layer(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        layer: LayerId,
+    ) -> Result<Registered, NodeError> {
+        self.inner.register_layer(call, device, layer)
+    }
+    fn upload_batch(&self, batch: &Batch) -> Result<BatchResult, NodeError> {
+        if batch.layers.iter().any(|part| part.layer == self.bad) {
+            return Err(NodeError::refused(
+                javelin_sender::mock::FRAME_CHECKSUM_MISMATCH,
+                "a frame does not match its hash",
+            ));
+        }
+        self.inner.upload_batch(batch)
+    }
+    fn missing_chunks(
+        &self,
+        device: DeviceId,
+        ids: &[ContentId],
+    ) -> Result<Vec<ContentId>, NodeError> {
+        self.inner.missing_chunks(device, ids)
+    }
+    fn upload_chunks(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        chunks: &[Chunk],
+    ) -> Result<(), NodeError> {
+        self.inner.upload_chunks(call, device, chunks)
+    }
+    fn publish(
+        &self,
+        device: DeviceId,
+        request: &FrozenRequest,
+    ) -> Result<PublishOutcome, NodeError> {
+        self.inner.publish(device, request)
+    }
+    fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
+        self.inner.resolve(action)
+    }
+}
+
+#[test]
+fn a_refused_layer_is_parked_alone_and_the_healthy_layers_drain() {
+    let machine = Machine::new();
+    let (bad, good) = (machine.layer(), machine.layer());
+    save(&machine, bad, "damaged");
+    save(&machine, good, "fine");
+    let node = Arc::new(RefuseLayer {
+        inner: MockNode::in_memory(),
+        bad,
+    });
+    let parts = machine.parts(node.clone());
+    assert_eq!(
+        sync_os_job(&parts, &Settings::default(), Some(5)).unwrap(),
+        0
+    );
+    assert_eq!(
+        bytes_of(node.inner.frames(good).unwrap()),
+        bytes_of(machine.logs.all_frames(good).unwrap())
+    );
+    let parked = machine.queue.parked().unwrap();
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].0, ItemName::Layer(bad));
+    assert_eq!(parked[0].1.reason, ParkReason::Refused);
+    assert_eq!(
+        parked[0].1.code,
+        javelin_sender::mock::FRAME_CHECKSUM_MISMATCH
+    );
+}
+
+#[test]
+fn an_unregistered_empty_layer_is_remaining_work_when_offline() {
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    let layer = machine.layer();
+    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
+    machine.queue.ensure_layer_item(&lock, layer).unwrap();
+    drop(lock);
+    node.set_faults(Faults {
+        unreachable: true,
+        ..Faults::default()
+    })
+    .unwrap();
+    assert_eq!(
+        interactive(&machine, &node),
+        Interactive::Offline { remaining: 1 }
+    );
+    assert!(machine.queue.contains(ItemName::Layer(layer)));
 }

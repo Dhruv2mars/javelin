@@ -20,6 +20,7 @@ fn checked(layout: &Layout, tracked: &BTreeMap<String, String>) -> ByteCheck {
         disposable: [path(".next")].into(),
         stash: layout.paths.stash.clone(),
         save_lock: layout.paths.save_lock.clone(),
+        live_folder: None,
     }
 }
 
@@ -80,7 +81,7 @@ fn a_checked_item_is_deleted_once_every_file_passes_and_every_entry_is_credited(
         })
         .unwrap();
     assert!(report.ran);
-    assert_eq!(report.retired, [id]);
+    assert_eq!(report.retired, [id], "{report:?}");
     assert!(report.stashed.is_empty());
     assert_eq!(credited.get(), 8);
     assert!(!record.trash_path.exists());
@@ -224,6 +225,43 @@ fn a_process_working_inside_an_item_holds_the_whole_item() {
     child.wait().unwrap();
     assert_eq!(report.busy, [id]);
     assert_eq!(tree(&item).len(), 3);
+    assert_eq!(layout.drain().retired, [id]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_folder_handle_inside_an_item_holds_the_whole_item() {
+    // A process holding a folder open inside the item can open files relative to it after the
+    // drainer's snapshot, so the whole item waits.
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    let id = trash_layer(&layout, Some(checked(&layout, &tracked_of(&TRACKED))));
+    let item = layout.trash.record(&id).unwrap().unwrap().trash_path;
+    let holder = Holder::spawn("read", &item.join("dir"));
+    let report = layout.drain();
+    assert_eq!(report.busy, [id]);
+    assert_eq!(tree(&item).len(), 3);
+    drop(holder);
+    assert_eq!(layout.drain().retired, [id]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_untracked_file_in_a_disposable_folder_is_not_deleted_while_a_process_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &[(".next/cache/x.bin", "cache")]);
+    // Held through a hard link outside the item, so only the per-file check can see it.
+    let outside = dir.path().join("link.bin");
+    fs::hard_link(layout.paths.folder.join(".next/cache/x.bin"), &outside).unwrap();
+    let id = trash_layer(&layout, Some(checked(&layout, &BTreeMap::new())));
+    let item = layout.trash.record(&id).unwrap().unwrap().trash_path;
+    let holder = Holder::spawn("write", &outside);
+    let report = layout.drain();
+    assert_eq!(report.busy, [id]);
+    assert!(item.join(".next/cache/x.bin").exists());
+    drop(holder);
     assert_eq!(layout.drain().retired, [id]);
 }
 
@@ -525,206 +563,109 @@ fn a_drain_killed_at_varied_points_resumes_and_loses_nothing() {
 }
 
 #[test]
-fn update_swaps_files_in_and_a_late_write_through_an_old_handle_is_kept() {
-    use std::io::Write;
+fn a_record_naming_a_folder_outside_the_machine_folder_is_refused_and_nothing_moves() {
     let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
     let layout = Layout::at(dir.path());
-    write_tree(
-        &layout.paths.folder,
-        &[
-            ("a.txt", "old a"),
-            ("gone.txt", "old gone"),
-            ("local.txt", "mine"),
-        ],
-    );
-    let mut handle = fs::OpenOptions::new()
-        .append(true)
-        .open(layout.paths.folder.join("a.txt"))
-        .unwrap();
-    let old = |text: &str| Expected::of_bytes(text.as_bytes(), Mode::File);
-    let changes = [
-        update::Change::Write {
-            path: path("a.txt"),
-            old: Some(old("old a")),
-            new: old("new a"),
-        },
-        update::Change::Write {
-            path: path("sub/added.txt"),
-            old: None,
-            new: old("added"),
-        },
-        update::Change::Write {
-            path: path("local.txt"),
-            old: None,
-            new: old("theirs"),
-        },
-        update::Change::Delete {
-            path: path("gone.txt"),
-            old: old("old gone"),
-        },
-    ];
-    let incoming = BTreeMap::from([
-        ("a.txt", "new a"),
-        ("sub/added.txt", "added"),
-        ("local.txt", "theirs"),
-    ]);
-    let target = update::Target {
-        trash: &layout.trash,
-        layer: layout.paths.layer,
-        folder: &layout.paths.folder,
-        stash: &layout.paths.stash,
-        save_lock: &layout.paths.save_lock,
-    };
-    let snapshot = Snapshot::take(Uninspectable::OtherUsersIgnored).unwrap();
-    let applied = update::apply(
-        &target,
-        ItemKind::Update,
-        &changes,
-        &mut |p, to| fs::write(to, incoming[p.as_str()]),
-        &snapshot,
-    )
-    .unwrap();
-    assert_eq!(applied.replaced, [path("a.txt"), path("local.txt")]);
-    assert_eq!(applied.added, [path("sub/added.txt")]);
-    assert_eq!(applied.deleted, [path("gone.txt")]);
-    assert_eq!(
-        tree(&layout.paths.folder),
-        BTreeMap::from([
-            ("a.txt".to_string(), "new a".to_string()),
-            ("local.txt".to_string(), "theirs".to_string()),
-            ("sub/added.txt".to_string(), "added".to_string()),
-        ])
-    );
-    // A tool still holding the old file writes to it after the swap.
-    handle.write_all(b" + late").unwrap();
-    drop(handle);
+    let precious = elsewhere.path().join("precious");
+    write_tree(&precious, &[("keep.txt", "keep")]);
+    let identity = Identity::of(&precious).unwrap().unwrap();
+    let id = ItemId::generate().unwrap();
+    let record =
+        layout
+            .trash
+            .new_record(id, ItemKind::Close, &precious, Shape::Folder { identity });
+    layout.trash.write_record(&record).unwrap();
+
+    let recovery = layout.trash.recover().unwrap();
+    assert!(recovery.redone.is_empty() && recovery.retired.is_empty());
+    assert_eq!(recovery.refused.len(), 1, "{recovery:?}");
     let report = layout.drain();
-    assert_eq!(report.retired.len(), 1);
-    assert_eq!(
-        tree(&layout.paths.stash),
-        BTreeMap::from([
-            ("a.txt".to_string(), "old a + late".to_string()),
-            ("local.txt".to_string(), "mine".to_string())
-        ])
-    );
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(tree(&precious)["keep.txt"], "keep");
+    // The record is kept, for a person to look at.
+    assert!(layout.trash.record(&id).is_err());
+}
+
+#[test]
+fn a_moved_record_whose_trash_path_names_another_folder_drains_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    let identity = Identity::of(&layout.paths.folder).unwrap().unwrap();
+    let id = ItemId::generate().unwrap();
+    let record = Record {
+        moved: true,
+        trash_path: layout.paths.folder.clone(),
+        ..layout.trash.new_record(
+            id,
+            ItemKind::SpareClone,
+            &layout.paths.folder,
+            Shape::Folder { identity },
+        )
+    };
+    layout.trash.write_record(&record).unwrap();
+    let report = layout.drain();
+    assert!(report.retired.is_empty());
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(tree(&layout.paths.folder).len(), 3);
+}
+
+#[test]
+fn an_item_folder_that_is_not_the_one_recorded_is_kept_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    let id = trash_layer(&layout, None);
+    // Something else now sits at the item's trash path.
+    let item = layout.trash.dir().join(id.to_string());
+    fs::rename(&item, dir.path().join("moved-away")).unwrap();
+    write_tree(&item, &[("other.txt", "not the item")]);
+    let report = layout.drain();
+    assert!(report.retired.is_empty());
+    assert_eq!(report.refused.len(), 1, "{report:?}");
+    assert_eq!(tree(&item)["other.txt"], "not the item");
 }
 
 #[cfg(unix)]
 #[test]
-fn update_skips_a_path_mapped_writable_and_names_the_process() {
+fn an_owner_and_a_recovery_move_only_under_one_lock() {
+    let moves = |dir: &std::path::Path| dir.join("records/moves.lock");
+    // The owner, stopped between writing its record and renaming, holds the lock: a
+    // recovery can't look at the record until the owner has finished.
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::at(dir.path());
-    write_tree(&layout.paths.folder, &[("m.bin", "mapped bytes")]);
-    let holder = Holder::spawn("map", &layout.paths.folder.join("m.bin"));
-    let target = update::Target {
-        trash: &layout.trash,
-        layer: layout.paths.layer,
-        folder: &layout.paths.folder,
-        stash: &layout.paths.stash,
-        save_lock: &layout.paths.save_lock,
-    };
-    let change = update::Change::Write {
-        path: path("m.bin"),
-        old: Some(Expected::of_bytes(b"mapped bytes", Mode::File)),
-        new: Expected::of_bytes(b"new", Mode::File),
-    };
-    let snapshot = Snapshot::take(Uninspectable::OtherUsersIgnored).unwrap();
-    let applied = update::apply(
-        &target,
-        ItemKind::Update,
-        &[change],
-        &mut |_, to| fs::write(to, "new"),
-        &snapshot,
-    )
-    .unwrap();
-    assert_eq!(applied.skipped.len(), 1);
-    assert!(applied.skipped[0].pids.contains(&holder.pid()));
-    assert_eq!(
-        fs::read_to_string(layout.paths.folder.join("m.bin")).unwrap(),
-        "mapped bytes"
-    );
-    assert_eq!(layout.drain().retired.len(), 1);
-    assert!(tree(&layout.paths.stash).is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn an_update_killed_mid_swap_is_finished_by_its_own_recovery() {
-    // The child can't share the closure, so the kill is replayed by hand: record written,
-    // one path staged and swapped, the next staged only, the last not staged at all.
-    let dir = tempfile::tempdir().unwrap();
-    let layout = Layout::at(dir.path());
-    write_tree(
-        &layout.paths.folder,
-        &[("a", "old a"), ("b", "old b"), ("c", "old c")],
-    );
-    let e = |text: &str| Expected::of_bytes(text.as_bytes(), Mode::File);
-    let id = layout
-        .trash
-        .begin_file_set(FileSetItem {
-            kind: ItemKind::Update,
-            layer: Some(layout.paths.layer),
-            entries: 3,
-            source: layout.paths.folder.clone(),
-            paths: vec![path("a"), path("b"), path("c")],
-            incoming: BTreeMap::from([
-                (path("a"), e("new a")),
-                (path("b"), e("new b")),
-                (path("c"), e("new c")),
-            ]),
-            check: Some(ByteCheck {
-                files: BTreeMap::from([
-                    (path("a"), e("old a")),
-                    (path("b"), e("old b")),
-                    (path("c"), e("old c")),
-                ]),
-                disposable: Default::default(),
-                stash: layout.paths.stash.clone(),
-                save_lock: layout.paths.save_lock.clone(),
-            }),
-        })
-        .unwrap();
-    fs::write(layout.trash.file_set_path(&id, &path("a")), "new a").unwrap();
-    rename::exchange(
-        &layout.trash.file_set_path(&id, &path("a")),
-        &layout.paths.folder.join("a"),
-    )
-    .unwrap();
-    fs::write(layout.trash.file_set_path(&id, &path("b")), "new b").unwrap();
-    assert_eq!(layout.trash.recover().unwrap().waiting, [id]);
+    write_tree(&layout.paths.folder, &TRACKED);
+    let owner = testkit::Paused::start("trash-folder", dir.path(), "trash:recorded");
     assert!(
-        layout.drain().retired.is_empty(),
-        "an unmoved file set never drains"
+        javelin_os::FileLock::try_acquire(&moves(dir.path()))
+            .unwrap()
+            .is_none()
     );
+    owner.resume();
+    let recovery = layout.trash.recover().unwrap();
+    assert_eq!(recovery, Recovery::default());
+    assert!(layout.trash.list().unwrap().records[0].moved);
 
-    let target = update::Target {
-        trash: &layout.trash,
-        layer: layout.paths.layer,
-        folder: &layout.paths.folder,
-        stash: &layout.paths.stash,
-        save_lock: &layout.paths.save_lock,
-    };
-    let snapshot = Snapshot::take(Uninspectable::OtherUsersIgnored).unwrap();
-    let staged = std::cell::RefCell::new(vec![]);
-    update::recover(
-        &target,
-        &id,
-        &mut |p, to| {
-            staged.borrow_mut().push(p.clone());
-            fs::write(to, format!("new {p}"))
-        },
-        &snapshot,
-    )
-    .unwrap();
-    assert_eq!(*staged.borrow(), [path("c")]);
-    assert_eq!(
-        tree(&layout.paths.folder),
-        BTreeMap::from([
-            ("a".into(), "new a".into()),
-            ("b".into(), "new b".into()),
-            ("c".into(), "new c".into())
-        ])
+    // A recovery, stopped between its two checks, holds it too: the owner can't move in
+    // between and leave a folder that nothing records.
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &TRACKED);
+    assert!(testkit::run_killed(
+        "trash-folder",
+        dir.path(),
+        "trash:recorded"
+    ));
+    let recovering = testkit::Paused::start("trash-recover", dir.path(), "trash:recovery-checked");
+    assert!(
+        javelin_os::FileLock::try_acquire(&moves(dir.path()))
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(layout.drain().retired, [id]);
-    assert!(tree(&layout.paths.stash).is_empty());
+    recovering.resume();
+    let listing = layout.trash.list().unwrap();
+    assert!(listing.records[0].moved && listing.unrecorded.is_empty());
+    assert!(!layout.paths.folder.exists());
 }
+mod updates;

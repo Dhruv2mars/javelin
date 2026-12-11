@@ -47,27 +47,76 @@ fn hash_reader(mut reader: impl Read, buffer: &mut [u8]) -> io::Result<ContentId
 }
 
 /// Hashes a regular file without filling the page cache, so a 100k-file byte check doesn't
-/// evict the pages agents are working from. macOS: F_NOCACHE.
-#[cfg(target_vendor = "apple")]
+/// evict the pages agents are working from.
 pub fn hash_uncached(path: &Path) -> io::Result<ContentId> {
+    hash_opened(&|direct: bool| {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if direct {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_DIRECT);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = direct;
+        options.open(path)
+    })
+    .map(|(id, _)| id)
+}
+
+/// The content ID of the entry `name` in `dir`, which `stat` describes, read without following
+/// any link. None when the entry opened is not the one `stat` describes (it was replaced).
+#[cfg(unix)]
+pub(crate) fn content_at(
+    dir: &crate::at::Dir,
+    name: &std::ffi::OsStr,
+    stat: &crate::at::Stat,
+) -> io::Result<Option<ContentId>> {
+    if stat.kind == crate::at::Kind::Symlink {
+        return Ok(Some(ContentId::of(&link_bytes(&dir.read_link(name)?))));
+    }
+    let (id, file) = hash_opened(&|direct: bool| {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let extra = if direct { libc::O_DIRECT } else { 0 };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let extra = {
+            let _ = direct;
+            0
+        };
+        dir.open_read(name, extra)
+    })?;
+    let opened = crate::at::fstat(&file)?;
+    Ok((opened.dev == stat.dev && opened.ino == stat.ino).then_some(id))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn content_at(
+    _dir: &crate::at::Dir,
+    _name: &std::ffi::OsStr,
+    _stat: &crate::at::Stat,
+) -> io::Result<Option<ContentId>> {
+    Err(crate::at::require("an anchored read").unwrap_err())
+}
+
+/// Opens with `open` (asked for an uncached descriptor first) and hashes. macOS: F_NOCACHE.
+#[cfg(target_vendor = "apple")]
+fn hash_opened(open: &dyn Fn(bool) -> io::Result<File>) -> io::Result<(ContentId, File)> {
     use std::os::fd::AsRawFd;
-    let file = File::open(path)?;
+    let file = open(true)?;
     // SAFETY: the descriptor is open for the life of `file`; F_NOCACHE takes an int. A
     // filesystem that refuses it only costs cache, so the result is not checked.
     unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
-    hash_reader(&file, &mut vec![0; CHUNK])
+    let id = hash_reader(&file, &mut vec![0; CHUNK])?;
+    Ok((id, file))
 }
 
 /// Linux: O_DIRECT. A filesystem without it (tmpfs, some FUSE and network ones) refuses the
 /// open or the read with EINVAL; then a buffered read drops its pages afterwards.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn hash_uncached(path: &Path) -> io::Result<ContentId> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+fn hash_opened(open: &dyn Fn(bool) -> io::Result<File>) -> io::Result<(ContentId, File)> {
+    use std::os::fd::AsRawFd;
     const ALIGN: usize = 4096;
-    let direct = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path);
+    let direct = open(true);
     match direct {
         Ok(file) => {
             // O_DIRECT needs a buffer aligned to the logical block size; 4096 covers every
@@ -76,23 +125,26 @@ pub fn hash_uncached(path: &Path) -> io::Result<ContentId> {
             let start = buffer.as_ptr().align_offset(ALIGN);
             match hash_reader(&file, &mut buffer[start..start + CHUNK]) {
                 Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
-                other => return other,
+                Err(error) => return Err(error),
+                Ok(id) => return Ok((id, file)),
             }
         }
         Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {}
         Err(error) => return Err(error),
     }
-    let file = File::open(path)?;
+    let file = open(false)?;
     let id = hash_reader(&file, &mut vec![0; CHUNK])?;
     // SAFETY: the descriptor is open for the life of `file`. Dropping pages is advice only.
     unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    Ok(id)
+    Ok((id, file))
 }
 
 /// Elsewhere (Windows today): a plain read.
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
-pub fn hash_uncached(path: &Path) -> io::Result<ContentId> {
-    hash_reader(File::open(path)?, &mut vec![0; CHUNK])
+fn hash_opened(open: &dyn Fn(bool) -> io::Result<File>) -> io::Result<(ContentId, File)> {
+    let file = open(false)?;
+    let id = hash_reader(&file, &mut vec![0; CHUNK])?;
+    Ok((id, file))
 }
 
 /// Lowers this thread's disk priority until dropped, so the drainer's deletes and reads yield

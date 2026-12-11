@@ -1,36 +1,35 @@
 use std::{
-    ffi::OsString,
-    fs, io,
+    ffi::{OsStr, OsString},
+    io,
     path::{Path, PathBuf},
 };
 
-use super::rename::rename_new;
+use crate::at::{self, Dir};
 
-/// Moves `src` to `root/rel`, never overwriting anything. If that name is taken, the entry is
-/// kept beside it as a recovery copy (`name.javelin-recovered-<tag>`, then `-2`, `-3`, ...).
-/// If a parent on the way is a file, it goes under `root/javelin-recovered-<tag>/rel` instead.
-/// Returns where it landed.
-pub fn place(src: &Path, root: &Path, rel: &Path, tag: &str) -> io::Result<PathBuf> {
-    let direct = root.join(rel);
-    match try_place(src, &direct)? {
-        Placed::Done => return Ok(direct),
+/// Moves `from/name` to `root/rel`, never overwriting anything and never leaving `root`:
+/// each folder on the way is opened from `root` with no-follow (made if missing). If the name
+/// is taken, the entry is kept beside it as a recovery copy (`name.javelin-recovered-<tag>`, then
+/// `-2`, `-3`, ...). If a parent on the way is a file or a link, it goes under
+/// `root/javelin-recovered-<tag>/rel` instead. Returns where it landed, relative to `root`.
+pub fn place(from: &Dir, name: &OsStr, root: &Dir, rel: &Path, tag: &str) -> io::Result<PathBuf> {
+    match try_place(from, name, root, rel)? {
+        Placed::Done => return Ok(rel.to_path_buf()),
         Placed::Taken => {
-            if let Some(landed) = beside(src, &direct, tag)? {
+            if let Some(landed) = beside(from, name, root, rel, tag)? {
                 return Ok(landed);
             }
         }
         Placed::Blocked => {}
     }
-    let fallback = root.join(format!("javelin-recovered-{tag}")).join(rel);
-    match try_place(src, &fallback)? {
+    let fallback = Path::new(&format!("javelin-recovered-{tag}")).join(rel);
+    match try_place(from, name, root, &fallback)? {
         Placed::Done => Ok(fallback),
-        Placed::Taken => {
-            beside(src, &fallback, tag)?.ok_or_else(|| io::Error::other("no free recovery name"))
-        }
+        Placed::Taken => beside(from, name, root, &fallback, tag)?
+            .ok_or_else(|| io::Error::other("no free recovery name")),
         Placed::Blocked => Err(io::Error::other(format!(
             "no place for {} under {}",
             rel.display(),
-            root.display()
+            root.path().display()
         ))),
     }
 }
@@ -41,53 +40,38 @@ enum Placed {
     Blocked,
 }
 
-fn try_place(src: &Path, dest: &Path) -> io::Result<Placed> {
-    if let Some(parent) = dest.parent()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        return if parent_blocked(&error) {
-            Ok(Placed::Blocked)
-        } else {
-            Err(error)
-        };
-    }
-    match rename_new(src, dest) {
+fn try_place(from: &Dir, name: &OsStr, root: &Dir, rel: &Path) -> io::Result<Placed> {
+    let (parent, leaf) = match root.parent(rel, true) {
+        Ok(found) => found,
+        Err(error) if at::blocked(&error) => return Ok(Placed::Blocked),
+        Err(error) => return Err(error),
+    };
+    match from.rename_new(name, &parent, leaf) {
         Ok(()) => Ok(Placed::Done),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Placed::Taken),
-        Err(error) if parent_blocked(&error) => Ok(Placed::Blocked),
+        Err(error) if at::blocked(&error) => Ok(Placed::Blocked),
         Err(error) => Err(error),
     }
 }
 
-fn parent_blocked(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory
-    ) {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::ENOTDIR)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn beside(src: &Path, taken: &Path, tag: &str) -> io::Result<Option<PathBuf>> {
-    let Some(name) = taken.file_name() else {
+fn beside(
+    from: &Dir,
+    name: &OsStr,
+    root: &Dir,
+    taken: &Path,
+    tag: &str,
+) -> io::Result<Option<PathBuf>> {
+    let Some(leaf) = taken.file_name() else {
         return Ok(None);
     };
     for n in 1..=1000u32 {
-        let mut candidate = OsString::from(name);
+        let mut candidate = OsString::from(leaf);
         candidate.push(format!(".javelin-recovered-{tag}"));
         if n > 1 {
             candidate.push(format!("-{n}"));
         }
         let candidate = taken.with_file_name(candidate);
-        match try_place(src, &candidate)? {
+        match try_place(from, name, root, &candidate)? {
             Placed::Done => return Ok(Some(candidate)),
             Placed::Taken => continue,
             Placed::Blocked => return Ok(None),
@@ -99,15 +83,17 @@ fn beside(src: &Path, taken: &Path, tag: &str) -> io::Result<Option<PathBuf>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_taken_name_keeps_both_and_a_file_parent_falls_back() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("stash");
+        fs::create_dir(&root).unwrap();
+        let (src, stash) = (Dir::open(dir.path()).unwrap(), Dir::open(&root).unwrap());
         for content in ["one", "two", "three"] {
-            let src = dir.path().join(content);
-            fs::write(&src, content).unwrap();
-            place(&src, &root, Path::new("a/f"), "t").unwrap();
+            fs::write(dir.path().join(content), content).unwrap();
+            place(&src, OsStr::new(content), &stash, Path::new("a/f"), "t").unwrap();
         }
         assert_eq!(fs::read_to_string(root.join("a/f")).unwrap(), "one");
         assert_eq!(
@@ -118,10 +104,24 @@ mod tests {
             fs::read_to_string(root.join("a/f.javelin-recovered-t-2")).unwrap(),
             "three"
         );
-        let src = dir.path().join("deep");
-        fs::write(&src, "deep").unwrap();
-        let landed = place(&src, &root, Path::new("a/f/g"), "t").unwrap();
-        assert_eq!(landed, root.join("javelin-recovered-t/a/f/g"));
-        assert_eq!(fs::read_to_string(landed).unwrap(), "deep");
+        fs::write(dir.path().join("deep"), "deep").unwrap();
+        let landed = place(&src, OsStr::new("deep"), &stash, Path::new("a/f/g"), "t").unwrap();
+        assert_eq!(landed, Path::new("javelin-recovered-t/a/f/g"));
+        assert_eq!(fs::read_to_string(root.join(landed)).unwrap(), "deep");
+    }
+
+    #[test]
+    fn a_linked_folder_in_the_destination_is_never_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, outside) = (dir.path().join("stash"), dir.path().join("outside"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
+        fs::write(dir.path().join("f"), "late").unwrap();
+        let (src, stash) = (Dir::open(dir.path()).unwrap(), Dir::open(&root).unwrap());
+        let landed = place(&src, OsStr::new("f"), &stash, Path::new("a/f"), "t").unwrap();
+        assert_eq!(landed, Path::new("javelin-recovered-t/a/f"));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(fs::read_to_string(root.join(landed)).unwrap(), "late");
     }
 }

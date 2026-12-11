@@ -12,7 +12,8 @@
 //!
 //! - [`Log`]: the writer. [`Log::append`], [`Log::checkpoint`], [`Log::reclaim`].
 //! - [`LogReader`]: a reader in another process (the sender), which never writes.
-//! - [`set_uploaded`], [`uploaded`], [`positions`]: the uploaded sidecar and cheap status.
+//! - [`set_uploaded`], [`uploaded`], [`reconcile_uploaded`], [`positions`]: the uploaded
+//!   sidecar and cheap status.
 //! - [`Record`], [`decode_frame`]: the frame codec, shared with the node.
 //!
 //! # The folder
@@ -21,8 +22,8 @@
 //! |---|---|
 //! | `seg-<first position, 20 digits>.jlog` | a segment: records from that position on |
 //! | `writer.lock` | the writer's lock; never deleted |
-//! | `tail.hint` | where the last checkpoint is, so an open scans only what follows it |
-//! | `uploaded`, `uploaded.lock` | the position the node acknowledged |
+//! | `tail.hint` | the last flushed checkpoint, so an open scans only what follows it |
+//! | `uploaded`, `uploaded.lock` | the position the node acknowledged, and how far it is trusted |
 //! | `reclaim.intent`, `*.jlog.new` | an unfinished reclaim (removed by the next writer open) |
 //! | `cut/` | bytes a writer cut from a torn tail, and segments set aside, kept for doctor |
 //!
@@ -85,12 +86,23 @@
 //!
 //! - An append is one positional write; once it returns, the record survives a process kill.
 //! - A checkpoint appends its record and fully flushes the open segment (`F_FULLFSYNC` on
-//!   macOS, `fsync` elsewhere): every record through it survives power loss.
+//!   macOS, `fsync` elsewhere): every record through it survives power loss. It counts as
+//!   checkpointed only once that flush has returned; the tail hint, written after it, is how a
+//!   later open or a reader knows. A checkpoint an open finds past the hint (its writer may
+//!   have died inside the flush) reads as saved until the next flush of the segment covers it.
 //! - Sealing a segment flushes it, and starting the next flushes the folder, once per
 //!   segment. So every segment but the last is durable: damage there is reported as
-//!   corruption, never cut. Only the last segment can have a torn tail.
-//! - A writer's open cuts the last segment at the last whole record, keeping the cut bytes in
-//!   `cut/`. A reader's open never changes anything; it reads up to the last whole record.
+//!   corruption, never cut. A segment a killed writer made may lack a durable folder entry, so
+//!   the first checkpoint in a segment with no flushed checkpoint also flushes the folder.
+//!   An open never flushes; a steady-state checkpoint is one flush.
+//! - Only the last segment can have a torn tail, and only after its last flushed checkpoint:
+//!   damage at or before it, or a damaged header on a segment holding records, is corruption.
+//!   A writer's open cuts the tail at the last whole record, keeping the cut bytes in `cut/`.
+//!   A reader's open never changes anything; it reads up to the last whole record, opening
+//!   every segment oldest first so a concurrent reclaim can't split a save from its chunks.
+//! - The uploaded sidecar can outlive records power loss took. A writer's open caps the
+//!   trusted acknowledgement at the surviving tail until [`reconcile_uploaded`].
+//! - Reclaim flushes the tail before it drops a payload a later record supersedes.
 //!
 //! # Holds
 //!
@@ -125,7 +137,7 @@ pub use read::{ContentRead, LayerState, PathState, Positions, RawFrame, RawFrame
 pub use reader::{LogReader, positions};
 pub use reclaim::ReclaimReport;
 pub use store::Records;
-pub use uploaded::{set_uploaded, uploaded};
+pub use uploaded::{reconcile_uploaded, set_uploaded, uploaded};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -169,9 +181,14 @@ pub struct OpenReport {
     pub cut: Option<Cut>,
     /// Last segments whose header never landed, removed (when empty) or moved to `cut/`.
     pub set_aside: Vec<PathBuf>,
-    /// A reclaim was interrupted; its unfinished copies were removed and the old segments,
-    /// still whole, remain.
+    /// A reclaim was interrupted; its unfinished copies were removed. Each segment is whole,
+    /// as it was before the reclaim or as rewritten.
     pub interrupted_reclaim: bool,
+    /// The node acknowledged the log through this position, past what survived here (power
+    /// loss took records the node had acknowledged). Positions after the surviving tail count
+    /// as unacknowledged, for reclaim and status, until the caller reconciles with the node
+    /// and calls [`reconcile_uploaded`]. Reported by every open until then.
+    pub uploaded_beyond_tail: Option<Position>,
 }
 
 /// A torn tail cut from the last segment.

@@ -28,16 +28,15 @@ pub mod os_job;
 mod queue;
 mod sender;
 mod start;
-mod suffix;
 mod sync;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use error::Error;
 pub use logs::{LayerLogs, LogPositions};
 pub use node::{
-    Appended, Batch, BatchResult, Change, CheckpointMark, Chunk, Entry, Frame, FrozenRequest,
+    Appended, Batch, BatchResult, Change, Chunk, Entry, Frame, FrozenRequest, LOG_BEHIND,
     LayerFrames, LayerOutcome, Node, NodeError, Nodes, OneNode, PublishOutcome, PublishRequest,
-    Registered, Route, Seal, SealOutcome, SuffixUpload, Tail,
+    Registered, Route, Tail,
 };
 pub use queue::{
     ItemName, Items, LayerItem, ParkReason, PublishItem, QueueFolder, QueuedPublish, Why,
@@ -46,5 +45,4 @@ pub use sender::{Job, JobContext, Parts, RunEnd, Sender, SenderPaths, Settings, 
 pub use start::{
     Ensured, HEARTBEAT_STALE, Launch, StartReason, ensure_running, touch_heartbeat, wake_sender,
 };
-pub use suffix::{SuffixOutcome, last_shared_checkpoint, resend_offline_suffix, suffix_hash};
 pub use sync::{Interactive, backoff, sync_interactive, sync_os_job};
