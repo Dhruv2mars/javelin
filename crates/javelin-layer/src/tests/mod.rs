@@ -5,5 +5,7 @@ mod e2e;
 mod hibernation;
 #[cfg(unix)]
 mod kills;
+#[cfg(unix)]
+mod many;
 mod rebuild;
 mod support;
