@@ -15,8 +15,9 @@ use crate::{
     Cut, Error, Result,
     disk::{Disk, DiskFile},
     format::{
-        self, FRAME_HEADER, FRAME_OVERHEAD, Footer, Head, Hint, Kind, Record, SEGMENT_HEADER,
-        TRAILER,
+        self, FRAME_HEADER, FRAME_OVERHEAD, Head, Kind, Record,
+        segment::{self, Footer, SEGMENT_HEADER, TRAILER},
+        sidecar::{self, Hint},
     },
 };
 
@@ -243,27 +244,12 @@ pub(crate) fn read_footer(file: &dyn DiskFile, len: u64) -> io::Result<Option<Fo
     }
     let mut trailer = [0; TRAILER];
     file.read_exact_at(&mut trailer, len - TRAILER as u64)?;
-    let Some((start, body_len, body_crc)) = format::parse_trailer(&trailer, len) else {
+    let Some((start, body_len, body_crc)) = segment::parse_trailer(&trailer, len) else {
         return Ok(None);
     };
     let mut body = vec![0; body_len];
     file.read_exact_at(&mut body, start)?;
-    Ok(format::decode_footer(&body, body_crc, start))
-}
-
-/// The summary at the start of a footer, without reading the rest of it.
-pub(crate) fn read_summary(file: &dyn DiskFile, len: u64) -> io::Result<Option<[Position; 4]>> {
-    if len < HEADER + TRAILER as u64 {
-        return Ok(None);
-    }
-    let mut trailer = [0; TRAILER];
-    file.read_exact_at(&mut trailer, len - TRAILER as u64)?;
-    let Some((start, _, _)) = format::parse_trailer(&trailer, len) else {
-        return Ok(None);
-    };
-    let mut summary = [0; format::FOOTER_SUMMARY];
-    file.read_exact_at(&mut summary, start)?;
-    Ok(format::decode_summary(&summary))
+    Ok(segment::decode_footer(&body, body_crc, start))
 }
 
 /// CRC32C of a file's bytes before `end`.
@@ -312,9 +298,20 @@ fn short(error: io::Error, path: &Path, offset: u64) -> Error {
 
 pub(crate) fn read_hint(disk: &dyn Disk, dir: &Path) -> Option<Hint> {
     let file = disk.open(&dir.join(HINT_NAME), false).ok()?;
-    let mut bytes = [0; format::HINT_LEN];
+    let mut bytes = [0; sidecar::HINT_LEN];
     file.read_exact_at(&mut bytes, 0).ok()?;
-    format::decode_hint(&bytes)
+    sidecar::decode_hint(&bytes)
+}
+
+/// True when a whole, checksummed frame follows a segment's header.
+fn holds_a_frame(file: &Arc<dyn DiskFile>, len: u64) -> io::Result<bool> {
+    if len <= HEADER {
+        return Ok(false);
+    }
+    Ok(matches!(
+        Cursor::new(file.clone(), HEADER, len).step(false)?,
+        Step::Frame { .. }
+    ))
 }
 
 /// True when the hint's checkpoint frame is where it says, whole and checksummed.
@@ -391,9 +388,19 @@ pub(crate) struct Store {
     pub dir: PathBuf,
     pub segs: Vec<Seg>,
     pub writable: bool,
-    /// The last checkpoint with capture complete, and the last checkpoint of either kind.
+    /// The last checkpoint with capture complete, and the last checkpoint of either kind, of
+    /// those known flushed: the flush returned (the writer's own, or one a footer or the tail
+    /// hint vouches for, both written after it). Everything through them survives power loss.
     pub checkpointed: Position,
     pub last_checkpoint: Position,
+    /// The last checkpoint, and the last with capture complete, that a scan of the open
+    /// segment found past the flushed ones (0: none). A killed writer may have died before
+    /// their flush, so they count only once a flush covers them ([`Store::confirm`]).
+    pub unconfirmed_checkpoint: Position,
+    pub unconfirmed_complete: Position,
+    /// The open segment's folder entry is known flushed: the writer made the segment, or a
+    /// checkpoint in it was confirmed. A segment a killed writer made may not be.
+    pub entry_durable: bool,
     /// Chunk ID to (segment index, byte offset).
     chunk_index: Option<HashMap<ContentId, (usize, u32)>>,
 }
@@ -415,11 +422,33 @@ impl Store {
         let hint = read_hint(&*disk, dir);
         let mut repairs = Repairs::default();
         let mut tail = None;
+        // Checkpoints known flushed (from a footer or the hint, written only after a flush), and
+        // checkpoints a scan found that no flush is known to cover.
         let mut tail_complete = Position::ZERO;
         let mut tail_checkpoint = Position::ZERO;
+        let mut unconfirmed = (Position::ZERO, Position::ZERO);
+        let mut entry_durable = true;
+        // A reader opens every segment now, oldest first. Reclaim rewrites segments newest
+        // first, and a chunk frame always comes before the saves that name it, so a set of
+        // handles opened in this order never holds a save whose local chunk is missing from
+        // the older handle it lives in. Opening lazily, a reader could pair an old save with a
+        // rewritten chunk segment. The writer reclaims itself, so it opens lazily.
+        let mut opened: Vec<Option<Arc<dyn DiskFile>>> = Vec::with_capacity(firsts.len());
+        for &(first, part) in &firsts {
+            opened.push(if writable {
+                None
+            } else {
+                match disk.open(&dir.join(seg_name(first, part)), false) {
+                    Ok(file) => Some(file),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                }
+            });
+        }
         while let Some(&(first, part)) = firsts.last() {
             let path = dir.join(seg_name(first, part));
-            let file = match disk.open(&path, writable) {
+            let preopened = opened.get_mut(firsts.len() - 1).and_then(Option::take);
+            let file = match preopened.map_or_else(|| disk.open(&path, writable), Ok) {
                 Ok(file) => file,
                 // A reader can race a writer that is setting a broken segment aside.
                 Err(error) if !writable && error.kind() == io::ErrorKind::NotFound => {
@@ -429,14 +458,24 @@ impl Store {
                 Err(error) => return Err(error.into()),
             };
             let len = file.len()?;
+            // The hint names a checkpoint in this segment that a flush covered.
+            let hinted = hint.filter(|hint| hint.segment == first && hint.part == part);
             let mut header = [0; SEGMENT_HEADER];
             let header_ok = len >= HEADER && {
                 file.read_exact_at(&mut header, 0)?;
-                format::parse_segment_header(&header) == Some((first, part))
+                segment::parse_segment_header(&header) == Some((first, part))
             };
             if !header_ok {
                 // A segment's header lands before any of its records, and a checkpoint in the
-                // segment flushes it; a bad one means the segment was being created.
+                // segment flushes it. A bad one with nothing after it means the segment was
+                // being created; with records after it, or a flushed checkpoint in it, the
+                // header was damaged.
+                if hinted.is_some() || holds_a_frame(&file, len)? {
+                    return Err(corrupt(
+                        &path,
+                        "the segment header is damaged, and records follow it",
+                    ));
+                }
                 if writable {
                     repairs.set_aside.push(set_aside(&*disk, dir, &path, len)?);
                 }
@@ -458,11 +497,20 @@ impl Store {
                 });
                 break;
             }
-            let start = hint.filter(|hint| {
-                hint.segment == first
-                    && hint.part == part
-                    && hint_holds(&*file, &path, len, hint, first)
-            });
+            // Bytes through the hinted checkpoint were flushed, so damage there is corruption,
+            // never a torn tail; only what follows it can be torn.
+            if let Some(hint) = hinted
+                && !hint_holds(&*file, &path, len, &hint, first)
+            {
+                return Err(corrupt(
+                    &path,
+                    format!(
+                        "the flushed checkpoint {} at byte {} is damaged",
+                        hint.position, hint.offset
+                    ),
+                ));
+            }
+            let start = hinted;
             let (from, expected) =
                 start.map_or((HEADER, first), |hint| (hint.offset, hint.position));
             let found = scan(&file, from, len, expected)?;
@@ -470,9 +518,12 @@ impl Store {
                 tail_complete = hint.last_complete;
                 tail_checkpoint = hint.position;
             }
-            tail_complete = tail_complete.max(found.last_complete);
-            if let Some((position, _)) = found.last_checkpoint {
-                tail_checkpoint = position;
+            // A checkpoint confirmed in this segment means its folder entry was flushed too.
+            entry_durable = start.is_some();
+            if let Some((position, _)) = found.last_checkpoint
+                && position > tail_checkpoint
+            {
+                unconfirmed = (position, found.last_complete);
             }
             if found.end < len && writable {
                 let why = found
@@ -506,12 +557,13 @@ impl Store {
         }
         let mut segs: Vec<Seg> = firsts
             .iter()
+            .zip(&mut opened)
             .take(firsts.len().saturating_sub(1))
-            .map(|&(first, part)| Seg {
+            .map(|(&(first, part), file)| Seg {
                 first,
                 part,
                 path: dir.join(seg_name(first, part)),
-                file: None,
+                file: file.take(),
                 state: SegState::Sealed(None),
             })
             .collect();
@@ -522,29 +574,33 @@ impl Store {
             writable,
             checkpointed: tail_complete,
             last_checkpoint: tail_checkpoint,
+            unconfirmed_checkpoint: unconfirmed.0,
+            unconfirmed_complete: unconfirmed.1,
+            entry_durable,
             chunk_index: None,
         };
         if let Some(tail) = tail {
             segs.push(tail);
             store.segs = segs;
             if store.segs.len() >= 2 {
+                // The footer before the open segment, checked whole: its checkpoints are the
+                // flushed ones the open segment builds on.
                 let prev = store.segs.len() - 2;
-                let file = store.file(prev)?;
-                let path = store.segs[prev].path.clone();
-                let summary = read_summary(&*file, file.len()?)?
-                    .ok_or_else(|| corrupt(&path, "a sealed segment has no valid footer"))?;
-                let [first, last, checkpoint, complete] = summary;
-                if first != store.segs[prev].first || last.next() != store.segs[prev + 1].first {
-                    return Err(corrupt(
-                        &path,
-                        "positions do not continue into the next segment",
-                    ));
-                }
+                let footer = store.footer(prev)?;
+                let (checkpoint, complete) = (footer.last_checkpoint, footer.last_complete);
                 store.checkpointed = store.checkpointed.max(complete);
                 store.last_checkpoint = store.last_checkpoint.max(checkpoint);
             }
         }
         Ok((store, repairs))
+    }
+
+    /// Counts the checkpoints a scan found, once a flush covers the whole open segment.
+    pub(crate) fn confirm(&mut self) {
+        self.last_checkpoint = self.last_checkpoint.max(self.unconfirmed_checkpoint);
+        self.checkpointed = self.checkpointed.max(self.unconfirmed_complete);
+        self.unconfirmed_checkpoint = Position::ZERO;
+        self.unconfirmed_complete = Position::ZERO;
     }
 
     pub(crate) fn file(&mut self, i: usize) -> Result<Arc<dyn DiskFile>> {
@@ -569,6 +625,13 @@ impl Store {
                 return Err(corrupt(
                     path,
                     "the footer's positions do not match the segment names",
+                ));
+            }
+            if footer.last_checkpoint > footer.last || footer.last_complete > footer.last_checkpoint
+            {
+                return Err(corrupt(
+                    path,
+                    "the footer's checkpoints lie outside the positions it covers",
                 ));
             }
             self.segs[i].state = SegState::Sealed(Some(footer));
@@ -724,6 +787,25 @@ impl Store {
         }
     }
 
+    /// The length of a chunk this log holds, read from its frame header; `None` when the log
+    /// holds none.
+    pub(crate) fn chunk_len(&mut self, id: &ContentId) -> Result<Option<u32>> {
+        let Some(&(i, offset)) = self.chunk_index()?.get(id) else {
+            return Ok(None);
+        };
+        let file = self.file(i)?;
+        let path = &self.segs[i].path;
+        let mut header = [0; FRAME_HEADER];
+        file.read_exact_at(&mut header, u64::from(offset))
+            .map_err(|error| short(error, path, u64::from(offset)))?;
+        match format::parse_head(&header) {
+            Some(head) if head.kind == Kind::Chunk && head.len >= 32 => {
+                Ok(Some((head.len - 32) as u32))
+            }
+            _ => Err(corrupt(path, format!("byte {offset} is not a chunk frame"))),
+        }
+    }
+
     /// A chunk's bytes from this log, verified against its ID; `None` when the log has none.
     pub(crate) fn chunk(&mut self, id: &ContentId) -> Result<Option<Vec<u8>>> {
         let Some(&(i, offset)) = self.chunk_index()?.get(id) else {
@@ -839,7 +921,9 @@ pub struct Records<'a> {
 }
 
 impl Records<'_> {
-    fn advance(&mut self) -> Result<(Position, Record)> {
+    /// Moves to the next record frame, checked: whole, checksummed, a record, at the next
+    /// position. Chunk frames are skipped unread. The frame's bytes are then [`Self::frame`].
+    fn advance(&mut self) -> Result<Head> {
         loop {
             let cursor = match &mut self.cursor {
                 Some(cursor) => cursor,
@@ -860,10 +944,8 @@ impl Records<'_> {
                             head.position, self.next
                         )));
                     }
-                    let record =
-                        format::decode_payload(head.kind, format::payload(cursor.frame()))?;
                     self.next = self.next.next();
-                    return Ok((head.position, record));
+                    return Ok(head);
                 }
                 Step::Bad { offset, why } => {
                     return Err(Error::Corrupt(format!(
@@ -875,43 +957,19 @@ impl Records<'_> {
         }
     }
 
+    /// The bytes of the frame the last `advance` returned.
+    fn frame(&self) -> &[u8] {
+        self.cursor.as_ref().map_or(&[], Cursor::frame)
+    }
+
     /// Like iteration, but hands out each record's raw frame instead of decoding it.
     pub(crate) fn next_frame(&mut self, out: &mut Vec<u8>) -> Result<Option<(Position, usize)>> {
         if self.next > self.last {
             return Ok(None);
         }
-        loop {
-            let cursor = match &mut self.cursor {
-                Some(cursor) => cursor,
-                None => {
-                    let (i, offset) = self.store.locate(self.next)?;
-                    let end = self.store.end_of(i)?;
-                    let file = self.store.file(i)?;
-                    self.cursor.insert(Cursor::new(file, offset, end))
-                }
-            };
-            match cursor.step(true)? {
-                Step::End => self.cursor = None,
-                Step::Frame { loaded: false, .. } => {}
-                Step::Frame { offset, head, .. } => {
-                    if head.position != self.next || !head.kind.is_record() {
-                        return Err(Error::Corrupt(format!(
-                            "byte {offset} holds position {} where {} belongs",
-                            head.position, self.next
-                        )));
-                    }
-                    out.extend_from_slice(cursor.frame());
-                    self.next = self.next.next();
-                    return Ok(Some((head.position, head.frame_len())));
-                }
-                Step::Bad { offset, why } => {
-                    return Err(Error::Corrupt(format!(
-                        "{why} at byte {offset} before position {}",
-                        self.next
-                    )));
-                }
-            }
-        }
+        let head = self.advance()?;
+        out.extend_from_slice(self.frame());
+        Ok(Some((head.position, head.frame_len())))
     }
 
     /// The position the next item will have.
@@ -927,8 +985,14 @@ impl Iterator for Records<'_> {
         if self.next > self.last {
             return None;
         }
-        let item = self.advance();
+        let item = self.advance().and_then(|head| {
+            Ok((
+                head.position,
+                format::decode_payload(head.kind, format::payload(self.frame()))?,
+            ))
+        });
         if item.is_err() {
+            // Damage ends the walk: nothing after it is handed out.
             self.next = Position(u64::MAX);
         }
         Some(item)

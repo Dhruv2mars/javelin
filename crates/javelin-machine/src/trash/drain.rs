@@ -1,13 +1,18 @@
 use std::{
-    fs, io,
+    ffi::{OsStr, OsString},
+    io,
     path::{Path, PathBuf},
 };
 
 use javelin_model::{LayerId, Mode};
-use javelin_os::FileLock;
 
-use super::{ByteCheck, Expected, ItemId, Record, Trash, freeze, hash, kill, place, repo_path};
-use crate::procs::{Snapshot, Uninspectable};
+use super::{
+    ByteCheck, Expected, ItemId, ItemKind, Record, Trash, freeze, hash, kill, place, repo_path,
+};
+use crate::{
+    at::{self, Dir, Kind, Stat},
+    procs::{Snapshot, Uninspectable},
+};
 
 /// How the drainer runs.
 #[derive(Clone, Debug)]
@@ -79,7 +84,8 @@ pub struct Stashed {
     pub layer: Option<LayerId>,
     /// The file's path relative to the item.
     pub path: PathBuf,
-    /// Where it is now: the stash path, or a recovery copy beside a taken one.
+    /// Where it is now: the stash path, or a recovery copy beside a taken one (for a
+    /// hibernation whose Layer is live again, the Layer's own path, or a copy beside it).
     pub to: PathBuf,
     pub reason: StashReason,
 }
@@ -112,6 +118,16 @@ pub struct DrainReport {
     /// Folders in the trash with no record: reported, never deleted.
     pub unrecorded: Vec<PathBuf>,
     pub damaged: Vec<PathBuf>,
+    /// Records refused by a check, and items whose folder is not the one their record names,
+    /// with why: kept, and nothing deleted for them.
+    pub refused: Vec<(PathBuf, String)>,
+}
+
+/// How one item's drain ended.
+enum Ended {
+    Gone,
+    Busy,
+    Refused(String),
 }
 
 impl Trash {
@@ -125,21 +141,26 @@ impl Trash {
         load: &dyn Load,
         events: &mut dyn FnMut(&DrainEvent),
     ) -> io::Result<DrainReport> {
+        at::require("the drainer")?;
         let mut report = DrainReport::default();
-        let Some(_queue) = FileLock::try_acquire(&self.records.join("drain.lock"))? else {
+        let Some(_queue) = javelin_os::FileLock::try_acquire(&self.records.join("drain.lock"))?
+        else {
             return Ok(report);
         };
         report.ran = true;
-        report.waiting = self.recover()?.waiting;
+        let recovery = self.recover()?;
+        report.waiting = recovery.waiting;
         let listing = self.list()?;
         report.unrecorded = listing.unrecorded;
         report.damaged = listing.damaged;
+        report.refused = listing.refused;
         let _low = hash::LowPriority::enter();
         for record in listing.records {
             if !record.moved || options.only.is_some_and(|only| only != record.id) {
                 continue;
             }
             let mut item = ItemDrain {
+                trash: self,
                 record: &record,
                 check: record.check.as_ref(),
                 snapshot: None,
@@ -151,12 +172,13 @@ impl Trash {
                 busy: false,
                 report: &mut report,
             };
-            let done = item.run()?;
-            if done {
-                self.retire(&record.id)?;
-                report.retired.push(record.id);
-            } else {
-                report.busy.push(record.id);
+            match item.run()? {
+                Ended::Gone => {
+                    self.retire(&record.id)?;
+                    report.retired.push(record.id);
+                }
+                Ended::Busy => report.busy.push(record.id),
+                Ended::Refused(why) => report.refused.push((record.trash_path.clone(), why)),
             }
         }
         Ok(report)
@@ -164,6 +186,7 @@ impl Trash {
 }
 
 struct ItemDrain<'a> {
+    trash: &'a Trash,
     record: &'a Record,
     check: Option<&'a ByteCheck>,
     snapshot: Option<Snapshot>,
@@ -177,26 +200,45 @@ struct ItemDrain<'a> {
 }
 
 impl ItemDrain<'_> {
-    /// Drains one item. True when its folder is gone.
-    fn run(&mut self) -> io::Result<bool> {
-        let root = self.record.trash_path.clone();
-        if fs::symlink_metadata(&root).is_err() {
-            return Ok(true);
+    /// Drains one item: only the folder at the trash path the item's ID names, and only if it
+    /// is the folder its record names (by identity).
+    fn run(&mut self) -> io::Result<Ended> {
+        let trash = self.trash.trash_dir()?;
+        let name = OsString::from(self.record.id.to_string());
+        if trash.stat(&name)?.is_none() {
+            return Ok(Ended::Gone);
         }
         if self.check.is_some() {
-            // One pass per item is enough: no tool knows a path inside the trash, so a writer
-            // must have opened its file before the move, and the pass sees it. A process whose
-            // working directory is inside could open files relatively, so it holds the item.
+            // Taken before this drainer opens anything inside the item. One pass per item is enough: no tool knows a path inside the trash, so a writer
+            // must have opened its file before the move, and the pass sees it. A process that can
+            // open files inside without holding them yet (its working directory or an open
+            // folder inside, so relative opens) or one that can't be ruled out holds the whole
+            // item. Any holder of a file, read-only included, holds that file.
             let snapshot = Snapshot::take(self.options.uninspectable)?;
-            let used = snapshot.folder(&root)?;
-            if !used.cwd.is_empty() || !used.unknown.is_empty() {
-                return Ok(false);
+            if snapshot.folder(&self.record.trash_path)?.may_open_inside() {
+                return Ok(Ended::Busy);
             }
             self.snapshot = Some(snapshot);
         }
-        let gone = self.folder(&root, Path::new(""), false)?;
+        let item = match self.trash.item_dir(self.record) {
+            Ok(item) => item,
+            Err(error) if freeze::refused(&error) => {
+                freeze::unfreeze_at(&trash, &name)?;
+                self.trash.item_dir(self.record)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                return Ok(Ended::Refused(error.to_string()));
+            }
+            Err(error) => return Err(error),
+        };
+        let emptied = self.folder(&item, Path::new(""), false)?;
+        let gone = emptied && !self.busy;
+        if gone {
+            freeze::remove_at(&trash, &name, true)?;
+            self.unlinked();
+        }
         self.flush_credit();
-        Ok(gone && !self.busy)
+        Ok(if gone { Ended::Gone } else { Ended::Busy })
     }
 
     fn flush_credit(&mut self) {
@@ -226,105 +268,154 @@ impl ItemDrain<'_> {
         }
     }
 
-    /// Empties and removes a folder. True when it is gone.
-    fn folder(&mut self, abs: &Path, rel: &Path, disposable: bool) -> io::Result<bool> {
-        let entries = match fs::read_dir(abs) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) if freeze::refused(&error) => {
-                freeze::unfreeze(abs)?;
-                fs::read_dir(abs)?
-            }
-            Err(error) => return Err(error),
-        };
+    /// Empties an open folder of the item (never following a link). True when it is empty.
+    fn folder(&mut self, dir: &Dir, rel: &Path, disposable: bool) -> io::Result<bool> {
         let mut kept = false;
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let (child_abs, child_rel) = (abs.join(&name), rel.join(&name));
-            let gone = if entry.file_type()?.is_dir() {
+        for name in dir.list()? {
+            let Some(stat) = dir.stat(&name)? else {
+                continue;
+            };
+            let child_rel = rel.join(&name);
+            let gone = if stat.is_dir() {
                 let disposable = disposable
                     || self.check.is_some_and(|check| {
                         repo_path(&child_rel)
                             .is_some_and(|folder| check.disposable.contains(&folder))
                     });
-                self.folder(&child_abs, &child_rel, disposable)?
+                let child = match dir.open_dir(&name) {
+                    Ok(child) => child,
+                    Err(error) if freeze::refused(&error) => {
+                        freeze::unfreeze_at(dir, &name)?;
+                        dir.open_dir(&name)?
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error),
+                };
+                let emptied = self.folder(&child, &child_rel, disposable)?;
+                if emptied {
+                    freeze::remove_at(dir, &name, true)?;
+                    self.unlinked();
+                }
+                emptied
             } else {
-                self.file(&child_abs, &child_rel, disposable)?
+                self.file(dir, &name, &stat, &child_rel, disposable)?
             };
             kept |= !gone;
         }
-        if kept {
-            return Ok(false);
-        }
-        freeze::remove_entry(abs, true)?;
-        self.unlinked();
-        Ok(true)
+        Ok(!kept)
     }
 
     /// Deletes, keeps for later, or stashes one non-folder entry. True when it left the item.
-    fn file(&mut self, abs: &Path, rel: &Path, disposable: bool) -> io::Result<bool> {
+    fn file(
+        &mut self,
+        dir: &Dir,
+        name: &OsStr,
+        stat: &Stat,
+        rel: &Path,
+        disposable: bool,
+    ) -> io::Result<bool> {
         let Some(check) = self.check else {
-            freeze::remove_entry(abs, false)?;
+            freeze::remove_at(dir, name, false)?;
             self.unlinked();
             return Ok(true);
         };
         let expected = repo_path(rel).and_then(|path| check.files.get(&path).copied());
         match expected {
-            Some(expected) => self.verify(abs, rel, &expected),
+            Some(expected) => self.verify(dir, name, stat, rel, &expected),
             None if disposable => {
-                freeze::remove_entry(abs, false)?;
+                if self.held(stat) {
+                    return Ok(false);
+                }
+                freeze::remove_at(dir, name, false)?;
                 self.unlinked();
                 Ok(true)
             }
-            None => self.stash(abs, rel, StashReason::Unlisted),
+            None => self.stash(dir, name, rel, StashReason::Unlisted),
         }
     }
 
-    /// The byte check: never deleted on stat evidence. Size and mode must match, then the
-    /// uncached hash, then a second lstat must show nothing changed while it was read.
-    fn verify(&mut self, abs: &Path, rel: &Path, expected: &Expected) -> io::Result<bool> {
-        let before = match fs::symlink_metadata(abs) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(error) => return Err(error),
-        };
-        if self
+    /// Some process holds this file (by device and inode): it waits for a later drain.
+    fn held(&mut self, stat: &Stat) -> bool {
+        let held = self
             .snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.file(&before).in_use())
-        {
-            self.busy = true;
+            .is_some_and(|snapshot| snapshot.file_by_id(stat.dev, stat.ino).held());
+        self.busy |= held;
+        held
+    }
+
+    /// The byte check: never deleted on stat evidence. Size and mode must match, then the
+    /// uncached hash of the very entry stat-ed, then a second stat must show nothing changed
+    /// while it was read.
+    fn verify(
+        &mut self,
+        dir: &Dir,
+        name: &OsStr,
+        before: &Stat,
+        rel: &Path,
+        expected: &Expected,
+    ) -> io::Result<bool> {
+        if self.held(before) {
             return Ok(false);
         }
-        if !stat_matches(&before, expected) {
-            return self.stash(abs, rel, StashReason::Changed);
+        if !stat_matches(before, expected) {
+            return self.stash(dir, name, rel, StashReason::Changed);
         }
-        let Ok(actual) = hash::content_of(abs, &before) else {
-            return self.stash(abs, rel, StashReason::Changed);
+        let Ok(Some(actual)) = hash::content_at(dir, name, before) else {
+            return self.stash(dir, name, rel, StashReason::Changed);
         };
-        let after = fs::symlink_metadata(abs)?;
-        if actual != expected.hash || !unchanged(&before, &after) {
-            return self.stash(abs, rel, StashReason::Changed);
+        let Some(after) = dir.stat(name)? else {
+            return Ok(true);
+        };
+        if actual != expected.hash || !unchanged(before, &after) {
+            return self.stash(dir, name, rel, StashReason::Changed);
         }
         kill::point("drain:verified");
-        freeze::remove_entry(abs, false)?;
+        freeze::remove_at(dir, name, false)?;
         self.unlinked();
         kill::point("drain:unlinked");
         Ok(true)
     }
 
-    /// Moves a file to the Layer's stash under the Layer's save lock. A taken name keeps both.
-    fn stash(&mut self, abs: &Path, rel: &Path, reason: StashReason) -> io::Result<bool> {
+    /// Where a kept file goes: a hibernation's Layer folder when the Layer has been reopened
+    /// (vcs.md section 4: "If the Layer was reopened and the path is taken, the file is kept as
+    /// a recovery copy beside it"), otherwise the Layer's stash. Called under the save lock.
+    fn destination(&self, check: &ByteCheck) -> io::Result<Dir> {
+        if self.record.kind == ItemKind::Hibernation
+            && let Some(folder) = &check.live_folder
+        {
+            match self.trash.open_under(folder, false) {
+                Ok(live) if live.stat(OsStr::new(crate::hibernate::MARKER))?.is_none() => {
+                    return Ok(live);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound || at::blocked(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.trash.open_under(&check.stash, true)
+    }
+
+    /// Moves a file out of the item under the Layer's save lock, to the Layer's stash, or back
+    /// into the Layer if it is live again. A taken name keeps both.
+    fn stash(
+        &mut self,
+        dir: &Dir,
+        name: &OsStr,
+        rel: &Path,
+        reason: StashReason,
+    ) -> io::Result<bool> {
         let check = self.check.expect("only checked items stash");
-        let _save = FileLock::acquire(&check.save_lock)?;
-        let to = place::place(abs, &check.stash, rel, &self.record.id.to_string())?;
+        let _save = self.trash.save_lock(&check.save_lock)?;
+        let to = self.destination(check)?;
+        let landed = place::place(dir, name, &to, rel, &self.record.id.to_string())?;
+        to.sync()?;
         kill::point("drain:stashed");
         let stashed = Stashed {
             item: self.record.id,
             layer: self.record.layer,
             path: rel.to_path_buf(),
-            to,
+            to: to.path().join(landed),
             reason,
         };
         (self.events)(&DrainEvent::Stashed(stashed.clone()));
@@ -333,35 +424,20 @@ impl ItemDrain<'_> {
     }
 }
 
-fn stat_matches(meta: &fs::Metadata, expected: &Expected) -> bool {
-    let kind = meta.file_type();
+fn stat_matches(stat: &Stat, expected: &Expected) -> bool {
     let mode_ok = match expected.mode {
-        Mode::Symlink => kind.is_symlink(),
-        Mode::File | Mode::Executable if !kind.is_file() => false,
-        #[cfg(unix)]
-        mode => {
-            use std::os::unix::fs::PermissionsExt;
-            let executable = meta.permissions().mode() & 0o100 != 0;
-            executable == (mode == Mode::Executable)
-        }
-        #[cfg(not(unix))]
-        _ => true,
+        Mode::Symlink => stat.kind == Kind::Symlink,
+        Mode::File | Mode::Executable if stat.kind != Kind::File => false,
+        mode => (stat.mode & 0o100 != 0) == (mode == Mode::Executable),
     };
-    mode_ok && meta.len() == expected.size
+    mode_ok && stat.size == expected.size
 }
 
-/// Nothing about the file changed between two lstats.
-fn unchanged(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    let same = before.len() == after.len() && before.modified().ok() == after.modified().ok();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        same && before.ino() == after.ino()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        same
-    }
+/// Nothing about the entry changed between two stats.
+fn unchanged(before: &Stat, after: &Stat) -> bool {
+    before.size == after.size
+        && before.mtime == after.mtime
+        && before.ctime == after.ctime
+        && before.ino == after.ino
+        && before.dev == after.dev
 }

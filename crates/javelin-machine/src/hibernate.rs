@@ -4,10 +4,19 @@
 //!
 //! Every step that changes the folder writes an intent record first, so a kill at any point is
 //! finished or rolled back by the next command ([`recover`]). Before the stash step a
-//! hibernation rolls back; from it on, it rolls forward.
+//! hibernation rolls back; from it on, it rolls forward. The intent journals the identity
+//! (device and inode) of every folder it makes or moves: the real Layer folder, the stub, the
+//! rebuilt folder. Recovery tells which folder is which by those identities, never by whether
+//! a marker file is there, so a kill between making a folder and marking it, or between
+//! unmarking a stub and removing it, leaves nothing that recovery strands.
+//!
+//! Every move is root-anchored ([`crate::at`]): a link in the Layer, the stub or the stash is
+//! moved as a link, never followed. Where the platform has no atomic exchange, hibernation and
+//! reopen refuse before they change anything.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs, io,
     ops::Bound,
     path::{Path, PathBuf},
@@ -19,10 +28,11 @@ use javelin_os::{FileLock, flush_dir, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    at::{self, Dir, Kind},
     procs::{FolderUse, Snapshot, Uninspectable},
     trash::{
-        ByteCheck, Expected, FolderItem, ItemId, ItemKind, Trash, count_entries, kill,
-        place::place, rename, repo_path,
+        ByteCheck, Expected, FolderItem, Identity, ItemId, ItemKind, Trash, count_entries, kill,
+        place::place, present, repo_path,
     },
 };
 
@@ -282,6 +292,16 @@ struct Intent {
     rules: Rules,
     #[serde(default)]
     index: Option<BTreeMap<RepoPath, Expected>>,
+    /// The real Layer folder (hibernate), recorded before anything moves.
+    #[serde(default)]
+    real: Option<Identity>,
+    /// The stub folder, recorded as soon as it is made (hibernate) or before anything moves
+    /// (reopen). Absent only between a hibernation making the aside folder and recording it.
+    #[serde(default)]
+    stub: Option<Identity>,
+    /// The rebuilt folder (reopen), recorded once the rebuild returns.
+    #[serde(default)]
+    rebuilt: Option<Identity>,
 }
 
 fn write_intent(paths: &LayerPaths, intent: &Intent) -> io::Result<()> {
@@ -300,10 +320,7 @@ fn read_intent(paths: &LayerPaths) -> io::Result<Option<Intent>> {
 }
 
 fn retire_intent(paths: &LayerPaths) -> io::Result<()> {
-    match fs::remove_file(&paths.intent) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
+    present(fs::remove_file(&paths.intent))?;
     flush_dir(parent_of(&paths.intent))
 }
 
@@ -313,20 +330,60 @@ fn parent_of(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn exists(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
+/// One of a Layer's two folder names (the folder, the aside), opened through its parent.
+struct Spot {
+    parent: Dir,
+    name: OsString,
 }
 
-fn is_stub(folder: &Path) -> bool {
-    exists(&folder.join(MARKER))
-}
-
-fn flush_parents(paths: &LayerPaths) -> io::Result<()> {
-    flush_dir(parent_of(&paths.folder))?;
-    if parent_of(&paths.aside) != parent_of(&paths.folder) {
-        flush_dir(parent_of(&paths.aside))?;
+impl Spot {
+    fn of(path: &Path) -> io::Result<Spot> {
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has no name", path.display()),
+            )
+        })?;
+        Ok(Spot {
+            parent: Dir::open(parent_of(path))?,
+            name: name.to_os_string(),
+        })
     }
-    Ok(())
+
+    fn identity(&self) -> io::Result<Option<Identity>> {
+        Ok(self.parent.stat(&self.name)?.map(|stat| stat.identity()))
+    }
+
+    fn open(&self) -> io::Result<Dir> {
+        self.parent.open_dir(&self.name)
+    }
+
+    /// True if a folder is here holding the marker.
+    fn is_stub(&self) -> io::Result<bool> {
+        match self.open() {
+            Ok(dir) => Ok(dir.stat(OsStr::new(MARKER))?.is_some()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound || at::blocked(&error) => {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn spots(paths: &LayerPaths) -> io::Result<(Spot, Spot)> {
+    Ok((Spot::of(&paths.folder)?, Spot::of(&paths.aside)?))
+}
+
+fn flush_parents(folder: &Spot, aside: &Spot) -> io::Result<()> {
+    folder.parent.sync()?;
+    aside.parent.sync()
+}
+
+fn in_the_way(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} is in the way", path.display()),
+    )
 }
 
 /// Hibernates a Layer, steps 1 to 8 of vcs.md section 4. The caller checks [`eligibility`]
@@ -338,20 +395,22 @@ pub fn hibernate(
     reconciler: &mut dyn Reconciler,
     policy: Uninspectable,
 ) -> io::Result<Outcome> {
+    at::require("hibernation")?;
     // 1. The save lock.
     let _save = FileLock::acquire(&paths.save_lock)?;
     if let Some(recovered) = recover_locked(paths, trash)? {
         return Ok(Outcome::Recovered(recovered));
     }
-    if is_stub(&paths.folder) {
+    let (folder, aside) = spots(paths)?;
+    if folder.is_stub()? {
         return Ok(Outcome::AlreadyHibernated);
     }
-    if exists(&paths.aside) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is in the way", paths.aside.display()),
-        ));
+    if aside.identity()?.is_some() {
+        return Err(in_the_way(&paths.aside));
     }
+    let real = folder.identity()?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, paths.folder.display().to_string())
+    })?;
     let mut intent = Intent {
         format: 1,
         op: Op::Hibernate,
@@ -360,17 +419,25 @@ pub fn hibernate(
         stage: Stage::Swapping,
         rules: rules.clone(),
         index: None,
+        real: Some(real),
+        stub: None,
+        rebuilt: None,
     };
     write_intent(paths, &intent)?;
     kill::point("hibernate:intent");
 
     // 2. The stub is made beside the folder, marker included, then swapped in: the original
     //    path is never missing, and anything written to it from now on lands in the stub.
-    fs::create_dir(&paths.aside)?;
-    write_atomic(&paths.aside.join(MARKER), STUB_NOTE, true)?;
+    aside.parent.mkdir(&aside.name)?;
+    kill::point("hibernate:aside");
+    intent.stub = aside.identity()?;
+    write_intent(paths, &intent)?;
+    aside.open()?.write_control(OsStr::new(MARKER), STUB_NOTE)?;
     kill::point("hibernate:stub");
-    rename::exchange(&paths.aside, &paths.folder)?;
-    flush_parents(paths)?;
+    aside
+        .parent
+        .exchange(&aside.name, &folder.parent, &folder.name)?;
+    flush_parents(&folder, &aside)?;
     kill::point("hibernate:swapped");
 
     // 3. The full scan of the renamed folder, saving what changed.
@@ -379,7 +446,7 @@ pub fn hibernate(
     // 4. Flush the log. Any save means the Layer wasn't idle.
     reconciler.flush()?;
     if scan.saved > 0 {
-        let unsaved = roll_back(paths)?;
+        let unsaved = roll_back(paths, &intent)?;
         retire_intent(paths)?;
         return Ok(Outcome::Aborted {
             reason: Abort::ScanSaved(scan.saved),
@@ -389,7 +456,7 @@ pub fn hibernate(
     // 5. Re-check for live processes on the renamed folder.
     let used = Snapshot::take(policy)?.folder(&paths.aside)?;
     if used.in_use() {
-        let unsaved = roll_back(paths)?;
+        let unsaved = roll_back(paths, &intent)?;
         retire_intent(paths)?;
         return Ok(Outcome::Aborted {
             reason: Abort::InUse(used),
@@ -410,47 +477,66 @@ fn finish_hibernation(paths: &LayerPaths, trash: &Trash, intent: &Intent) -> io:
     let rules = &intent.rules;
     let empty = BTreeMap::new();
     let index = intent.index.as_ref().unwrap_or(&empty);
+    let (folder, aside) = spots(paths)?;
     let mut stashed = Vec::new();
     let mut trashed = 0;
-    if exists(&paths.aside) {
-        // 6. Stash what the rule doesn't allow deleting.
-        let mut disposable = BTreeSet::new();
-        let tag = intent.item.to_string();
-        stash_walk(
-            &paths.aside,
-            Path::new(""),
-            index,
-            rules,
-            &paths.stash,
-            &tag,
-            &mut disposable,
-            &mut stashed,
-        )?;
-        // The stash exists for every hibernated Layer, even when nothing needed stashing.
-        fs::create_dir_all(&paths.stash)?;
-        flush_dir(&paths.stash)?;
-        // 7. Trash the rest, with the index the scan wrote.
-        trashed = count_entries(&paths.aside)? + 1;
-        trash.trash_folder(FolderItem {
-            id: Some(intent.item),
-            kind: ItemKind::Hibernation,
-            layer: Some(paths.layer),
-            entries: trashed,
-            source: paths.aside.clone(),
-            key: None,
-            check: Some(ByteCheck {
-                files: index.clone(),
-                disposable,
-                stash: paths.stash.clone(),
-                save_lock: paths.save_lock.clone(),
-            }),
-        })?;
-    } else if trash.record(&intent.item)?.is_some() {
-        trash.finish_move(&intent.item)?;
+    match aside.identity()? {
+        Some(found) if Some(found) == intent.real => {
+            // 6. Stash what the rule doesn't allow deleting.
+            let mut disposable = BTreeSet::new();
+            let tag = intent.item.to_string();
+            let stash = Dir::create(&paths.stash)?;
+            stash_walk(
+                &aside.open()?,
+                Path::new(""),
+                index,
+                rules,
+                &stash,
+                &tag,
+                &mut disposable,
+                &mut stashed,
+            )?;
+            // The stash exists for every hibernated Layer, even when nothing needed stashing.
+            stash.sync()?;
+            // 7. Trash the rest, with the index the scan wrote.
+            trashed = count_entries(&paths.aside)? + 1;
+            trash.trash_folder(FolderItem {
+                id: Some(intent.item),
+                kind: ItemKind::Hibernation,
+                layer: Some(paths.layer),
+                entries: trashed,
+                source: paths.aside.clone(),
+                key: None,
+                check: Some(ByteCheck {
+                    files: index.clone(),
+                    disposable,
+                    stash: paths.stash.clone(),
+                    save_lock: paths.save_lock.clone(),
+                    live_folder: Some(paths.folder.clone()),
+                }),
+            })?;
+        }
+        Some(_) => return Err(in_the_way(&paths.aside)),
+        None => {
+            if trash.record(&intent.item)?.is_some() {
+                trash.finish_move(&intent.item)?;
+            }
+        }
     }
     kill::point("hibernate:trashed");
-    // 8. The marker says how to reopen.
-    write_atomic(&paths.folder.join(MARKER), MARKER_NOTE, true)?;
+    // 8. The marker says how to reopen; it goes only into the stub this hibernation made.
+    if folder.identity()? != intent.stub {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is not the stub this hibernation made",
+                paths.folder.display()
+            ),
+        ));
+    }
+    folder
+        .open()?
+        .write_control(OsStr::new(MARKER), MARKER_NOTE)?;
     kill::point("hibernate:marked");
     retire_intent(paths)?;
     Ok(Outcome::Hibernated {
@@ -460,18 +546,20 @@ fn finish_hibernation(paths: &LayerPaths, trash: &Trash, intent: &Intent) -> io:
     })
 }
 
-/// True if `folder` (at `rel`, named `name`) is reproducible build or cache output.
-fn disposable_folder(abs: &Path, rel: &RepoPath, rules: &Rules) -> bool {
+/// True if the folder `name` in `parent` (at `rel`) is reproducible build or cache output.
+fn disposable_folder(parent: &Dir, child: &Dir, rel: &RepoPath, rules: &Rules) -> io::Result<bool> {
     let name = rel.name();
-    rules.warm_folders.contains(rel)
+    let file = |dir: &Dir, name: &str| -> io::Result<bool> {
+        Ok(dir
+            .stat(OsStr::new(name))?
+            .is_some_and(|stat| stat.kind == Kind::File))
+    };
+    Ok(rules.warm_folders.contains(rel)
         || CACHE_FOLDERS.contains(&name)
-        || (name == "target"
-            && abs
-                .parent()
-                .is_some_and(|parent| parent.join("Cargo.toml").is_file()))
+        || (name == "target" && file(parent, "Cargo.toml")?)
         || (rules.python_env_disposable
             && (name == ".venv" || name == "venv")
-            && abs.join("pyvenv.cfg").is_file())
+            && file(child, "pyvenv.cfg")?))
 }
 
 /// True if some indexed path is below `folder`.
@@ -488,23 +576,25 @@ fn indexed_below(index: &BTreeMap<RepoPath, Expected>, folder: &RepoPath) -> boo
 /// included: dependency trees are kept, never deleted, until section 5 decides otherwise).
 #[allow(clippy::too_many_arguments)]
 fn stash_walk(
-    abs: &Path,
+    dir: &Dir,
     rel: &Path,
     index: &BTreeMap<RepoPath, Expected>,
     rules: &Rules,
-    stash: &Path,
+    stash: &Dir,
     tag: &str,
     disposable: &mut BTreeSet<RepoPath>,
     stashed: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(abs)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let (child_abs, child_rel) = (abs.join(&name), rel.join(&name));
+    for name in dir.list()? {
+        let Some(stat) = dir.stat(&name)? else {
+            continue;
+        };
+        let child_rel = rel.join(&name);
         let repo = repo_path(&child_rel);
-        if entry.file_type()?.is_dir() {
+        if stat.is_dir() {
             if let Some(folder) = &repo {
-                if disposable_folder(&child_abs, folder, rules) {
+                let child = dir.open_dir(&name)?;
+                if disposable_folder(dir, &child, folder, rules)? {
                     disposable.insert(folder.clone());
                     continue;
                 }
@@ -515,7 +605,7 @@ fn stash_walk(
                     || rules.warm_folders.iter().any(|warm| folder.contains(warm))
                 {
                     stash_walk(
-                        &child_abs, &child_rel, index, rules, stash, tag, disposable, stashed,
+                        &child, &child_rel, index, rules, stash, tag, disposable, stashed,
                     )?;
                     continue;
                 }
@@ -523,7 +613,7 @@ fn stash_walk(
         } else if repo.as_ref().is_some_and(|path| index.contains_key(path)) {
             continue;
         }
-        place(&child_abs, stash, &child_rel, tag)?;
+        place(dir, &name, stash, &child_rel, tag)?;
         kill::point("hibernate:stashed");
         stashed.push(child_rel);
     }
@@ -532,85 +622,120 @@ fn stash_walk(
 
 /// Puts the real folder back where the stub is, if they were swapped, then moves every file a
 /// tool wrote into the stub into the folder. A file the folder already has at that path goes
-/// to the stash as a recovery copy, so neither is lost. Returns the stub files' paths.
-fn roll_back(paths: &LayerPaths) -> io::Result<Vec<PathBuf>> {
-    if is_stub(&paths.folder) && exists(&paths.aside) && !is_stub(&paths.aside) {
-        rename::exchange(&paths.aside, &paths.folder)?;
-        flush_parents(paths)?;
+/// to the stash as a recovery copy, so neither is lost. Returns the stub files' paths. Which
+/// folder is which comes from the identities the intent recorded.
+fn roll_back(paths: &LayerPaths, intent: &Intent) -> io::Result<Vec<PathBuf>> {
+    let (folder, aside) = spots(paths)?;
+    if intent.stub.is_some()
+        && folder.identity()? == intent.stub
+        && aside.identity()? == intent.real
+    {
+        aside
+            .parent
+            .exchange(&aside.name, &folder.parent, &folder.name)?;
+        flush_parents(&folder, &aside)?;
         kill::point("hibernate:swapped-back");
     }
-    if is_stub(&paths.aside) {
-        let unsaved = take_stub_files(&paths.aside, &paths.folder, &paths.stash)?;
-        return Ok(unsaved);
+    let at_aside = aside.identity()?;
+    match intent.stub {
+        Some(stub) if at_aside == Some(stub) => take_stub_files(&aside, &folder, &paths.stash),
+        // Killed between making the aside folder and recording it: it is ours and holds nothing
+        // anyone could have written (nothing knows its path). Removing an empty folder can't
+        // lose a byte; a folder that isn't empty is refused, never removed.
+        None if at_aside.is_some() && at_aside != intent.real => {
+            if let Ok(dir) = aside.open() {
+                present(dir.remove(OsStr::new(MARKER), false))?;
+            }
+            aside.parent.remove(&aside.name, true)?;
+            aside.parent.sync()?;
+            Ok(Vec::new())
+        }
+        _ => Ok(Vec::new()),
     }
-    Ok(Vec::new())
 }
 
 /// Moves every non-marker file from the stub into `folder`, then removes the stub.
-fn take_stub_files(stub: &Path, folder: &Path, stash: &Path) -> io::Result<Vec<PathBuf>> {
+fn take_stub_files(stub: &Spot, folder: &Spot, stash: &Path) -> io::Result<Vec<PathBuf>> {
     let mut moved = Vec::new();
-    take_from(stub, Path::new(""), folder, stash, &mut moved)?;
+    let stub_dir = stub.open()?;
+    let folder_dir = folder.open()?;
+    let stash = Dir::create(stash)?;
+    take_from(&stub_dir, Path::new(""), &folder_dir, &stash, &mut moved)?;
+    let mut parents = BTreeSet::new();
     for path in &moved {
-        if let Some(parent) = folder.join(path).parent() {
-            flush_dir(parent)?;
+        parents.insert(path.parent().map(Path::to_path_buf));
+    }
+    for parent in parents {
+        match parent.filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => {
+                if let Some(dir) = present(folder_dir.walk(&parent, false))? {
+                    dir.sync()?;
+                }
+            }
+            None => folder_dir.sync()?,
         }
     }
-    remove_stub(stub)?;
+    stash.sync()?;
+    // The stub holds only its marker and empty folders now. These are Javelin's own.
+    present(stub_dir.remove(OsStr::new(MARKER), false))?;
+    kill::point("stub:unmarked");
+    remove_empty_tree(&stub_dir)?;
+    stub.parent.remove(&stub.name, true)?;
+    stub.parent.sync()?;
     Ok(moved)
 }
 
 fn take_from(
-    stub_dir: &Path,
+    stub_dir: &Dir,
     rel: &Path,
-    folder: &Path,
-    stash: &Path,
+    folder: &Dir,
+    stash: &Dir,
     moved: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(stub_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let child_rel = rel.join(&name);
+    for name in stub_dir.list()? {
         if rel.as_os_str().is_empty() && name == MARKER {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            take_from(&entry.path(), &child_rel, folder, stash, moved)?;
+        let Some(stat) = stub_dir.stat(&name)? else {
+            continue;
+        };
+        let child_rel = rel.join(&name);
+        if stat.is_dir() {
+            take_from(&stub_dir.open_dir(&name)?, &child_rel, folder, stash, moved)?;
             continue;
         }
-        let dest = folder.join(&child_rel);
-        if exists(&dest) {
-            place(&dest, stash, &child_rel, "stub")?;
-        }
-        match dest.parent().map(fs::create_dir_all).transpose() {
-            Ok(_) => rename::rename_new(&entry.path(), &dest)?,
-            // A file in the folder blocks a stub folder's path: keep the stub file in the stash.
-            Err(_) => {
-                place(&entry.path(), stash, &child_rel, "stub")?;
+        // A file the folder already has at that path is kept in the stash as a recovery copy.
+        match folder.parent(&child_rel, false) {
+            Ok((dest, leaf)) if dest.stat(leaf)?.is_some() => {
+                place(&dest, leaf, stash, &child_rel, "stub")?;
             }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound || at::blocked(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match folder.parent(&child_rel, true) {
+            Ok((dest, leaf)) => stub_dir.rename_new(&name, &dest, leaf)?,
+            // A file or a link in the folder blocks a stub folder's path: keep the stub file in
+            // the stash.
+            Err(error) if at::blocked(&error) => {
+                place(stub_dir, &name, stash, &child_rel, "stub")?;
+            }
+            Err(error) => return Err(error),
         }
         moved.push(child_rel);
     }
     Ok(())
 }
 
-/// Removes a stub that holds only its marker and empty folders. These are Javelin's own.
-fn remove_stub(stub: &Path) -> io::Result<()> {
-    match fs::remove_file(stub.join(MARKER)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    remove_empty_tree(stub)?;
-    flush_dir(parent_of(stub))
-}
-
-fn remove_empty_tree(dir: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            remove_empty_tree(&entry.path())?;
+/// Removes every empty folder below `dir`; anything else in it is an error, and stays.
+fn remove_empty_tree(dir: &Dir) -> io::Result<()> {
+    for name in dir.list()? {
+        if dir.stat(&name)?.is_some_and(|stat| stat.is_dir()) {
+            remove_empty_tree(&dir.open_dir(&name)?)?;
+            dir.remove(&name, true)?;
         }
     }
-    fs::remove_dir(dir)
+    Ok(())
 }
 
 /// What a reopen returned.
@@ -630,18 +755,17 @@ pub fn reopen(
     trash: &Trash,
     rebuild: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<ReopenOutcome> {
+    at::require("reopen")?;
     let _save = FileLock::acquire(&paths.save_lock)?;
     if let Some(recovered) = recover_locked(paths, trash)? {
         return Ok(ReopenOutcome::Recovered(recovered));
     }
-    if !is_stub(&paths.folder) {
+    let (folder, aside) = spots(paths)?;
+    if !folder.is_stub()? {
         return Ok(ReopenOutcome::NotHibernated);
     }
-    if exists(&paths.aside) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} is in the way", paths.aside.display()),
-        ));
+    if aside.identity()?.is_some() {
+        return Err(in_the_way(&paths.aside));
     }
     let mut intent = Intent {
         format: 1,
@@ -651,61 +775,67 @@ pub fn reopen(
         stage: Stage::Rebuilding,
         rules: Rules::default(),
         index: None,
+        real: None,
+        stub: folder.identity()?,
+        rebuilt: None,
     };
     write_intent(paths, &intent)?;
     rebuild(&paths.aside)?;
     kill::point("reopen:rebuilt");
     intent.stage = Stage::Rebuilt;
+    intent.rebuilt = aside.identity()?;
     write_intent(paths, &intent)?;
-    finish_reopen(paths).map(ReopenOutcome::Reopened)
+    finish_reopen(paths, &intent).map(ReopenOutcome::Reopened)
 }
 
-fn finish_reopen(paths: &LayerPaths) -> io::Result<Recovered> {
+fn finish_reopen(paths: &LayerPaths, intent: &Intent) -> io::Result<Recovered> {
     let mut done = Recovered::default();
-    if exists(&paths.aside) && !is_stub(&paths.aside) {
-        if exists(&paths.stash) {
-            restore(
-                &paths.stash,
-                Path::new(""),
-                &paths.aside,
-                &mut done.recovery_copies,
-            )?;
+    let (folder, aside) = spots(paths)?;
+    if intent.rebuilt.is_some() && aside.identity()? == intent.rebuilt {
+        if let Some(stash) = present(Dir::open(&paths.stash))? {
+            let mut copies = Vec::new();
+            restore(&stash, Path::new(""), &aside.open()?, &mut copies)?;
+            done.recovery_copies = copies.iter().map(|rel| paths.folder.join(rel)).collect();
         }
         kill::point("reopen:restored");
-        if is_stub(&paths.folder) {
-            rename::exchange(&paths.aside, &paths.folder)?;
-            flush_parents(paths)?;
+        if folder.identity()? == intent.stub {
+            aside
+                .parent
+                .exchange(&aside.name, &folder.parent, &folder.name)?;
+            flush_parents(&folder, &aside)?;
         }
         kill::point("reopen:swapped");
     }
-    if is_stub(&paths.aside) {
-        done.unsaved = take_stub_files(&paths.aside, &paths.folder, &paths.stash)?;
+    if intent.stub.is_some() && aside.identity()? == intent.stub {
+        done.unsaved = take_stub_files(&aside, &folder, &paths.stash)?;
     }
     retire_intent(paths)?;
     Ok(done)
 }
 
 /// Moves the stash's contents into the rebuilt folder. Folders on both sides merge; a name the
-/// rebuilt folder already has keeps both, the stash's copy beside it as a recovery copy.
-fn restore(
-    stash_dir: &Path,
-    rel: &Path,
-    folder: &Path,
-    copies: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(stash_dir)? {
-        let entry = entry?;
-        let child_rel = rel.join(entry.file_name());
-        let dest = folder.join(&child_rel);
-        let is_dir = entry.file_type()?.is_dir();
-        if is_dir && fs::symlink_metadata(&dest).is_ok_and(|meta| meta.is_dir()) {
-            restore(&entry.path(), &child_rel, folder, copies)?;
-            fs::remove_dir(entry.path())?;
+/// rebuilt folder already has keeps both, the stash's copy beside it as a recovery copy
+/// (returned relative to the folder).
+fn restore(stash: &Dir, rel: &Path, folder: &Dir, copies: &mut Vec<PathBuf>) -> io::Result<()> {
+    for name in stash.list()? {
+        let Some(stat) = stash.stat(&name)? else {
+            continue;
+        };
+        let child_rel = rel.join(&name);
+        let merge = stat.is_dir()
+            && match folder.stat_rel(&child_rel) {
+                Ok(found) => found.is_some_and(|stat| stat.is_dir()),
+                Err(error) if at::blocked(&error) => false,
+                Err(error) => return Err(error),
+            };
+        if merge {
+            restore(&stash.open_dir(&name)?, &child_rel, folder, copies)?;
+            stash.remove(&name, true)?;
             continue;
         }
-        let landed = place(&entry.path(), folder, &child_rel, "stash")?;
+        let landed = place(stash, &name, folder, &child_rel, "stash")?;
         kill::point("reopen:put-back");
-        if landed != dest {
+        if landed != child_rel {
             copies.push(landed);
         }
     }
@@ -715,6 +845,7 @@ fn restore(
 /// Finishes or rolls back an interrupted hibernate or reopen of this Layer, under its save
 /// lock. None when there was nothing to do.
 pub fn recover(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recovered>> {
+    at::require("hibernation's recovery")?;
     let _save = FileLock::acquire(&paths.save_lock)?;
     recover_locked(paths, trash)
 }
@@ -725,8 +856,7 @@ fn recover_locked(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recove
     };
     let recovered = match (intent.op, intent.stage) {
         (Op::Hibernate, Stage::Swapping) => {
-            // A stub made but never swapped in is still at the aside path, with nothing else.
-            let unsaved = roll_back(paths)?;
+            let unsaved = roll_back(paths, &intent)?;
             retire_intent(paths)?;
             Recovered {
                 rolled_back: true,
@@ -740,7 +870,10 @@ fn recover_locked(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recove
         }
         (Op::Reopen, Stage::Rebuilding) => {
             // A partial rebuild holds only what base and log can make again.
-            if exists(&paths.aside) && !is_stub(&paths.aside) {
+            let (_, aside) = spots(paths)?;
+            if let Some(found) = aside.identity()?
+                && Some(found) != intent.stub
+            {
                 let entries = count_entries(&paths.aside)? + 1;
                 trash.trash_folder(FolderItem {
                     id: None,
@@ -758,7 +891,7 @@ fn recover_locked(paths: &LayerPaths, trash: &Trash) -> io::Result<Option<Recove
                 ..Recovered::default()
             }
         }
-        (Op::Reopen, _) => finish_reopen(paths)?,
+        (Op::Reopen, _) => finish_reopen(paths, &intent)?,
     };
     Ok(Some(recovered))
 }

@@ -12,7 +12,10 @@ use javelin_model::{ContentId, Position, RepoPath};
 use crate::{
     Error, Log, Result,
     disk::DiskFile,
-    format::{self, Body, BodyRef, Footer, Kind, Record},
+    format::{
+        self, Body, BodyRef, Kind, Record,
+        segment::{self, Footer},
+    },
     log::{INTENT_NAME, NEW_SUFFIX},
     store::{self, Cursor, HEADER, SegState, Step},
 };
@@ -100,8 +103,11 @@ impl Log {
             uploaded: crate::uploaded::make_durable(&*disk, &dir)?,
             ..ReclaimReport::default()
         };
-        let uploaded = report.uploaded;
         let tail = self.store().tail();
+        // The open capped an acknowledgement past the surviving tail, so this never exceeds
+        // the tail; the clamp keeps reclaim safe whatever the sidecar says.
+        report.uploaded = report.uploaded.min(tail);
+        let uploaded = report.uploaded;
         let mut pins: Vec<(Position, Position)> = pins
             .iter()
             .map(|pin| (*pin.start(), (*pin.end()).min(tail)))
@@ -176,24 +182,21 @@ impl Log {
             report.bytes_after = report.bytes_before;
             return Ok(report);
         }
+        // A payload counts as superseded by later records, which power loss could still take
+        // from the open segment: they are flushed before anything they supersede is dropped.
+        // Sealing the open segment flushes it; otherwise one flush of the tail does.
         let last = self.store().segs.len() - 1;
         if targets.contains(&last) && matches!(self.store().segs[last].state, SegState::Open(_)) {
             self.roll_over()?;
+        } else {
+            self.flush_tail()?;
         }
 
+        // Recovery needs nothing from this marker: every rewrite is whole before its rename,
+        // and an open removes leftover copies whatever it finds. The empty marker only lets
+        // the next open report the interruption, so it is never flushed.
         let intent = dir.join(INTENT_NAME);
-        match disk.remove(&intent) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => {}
-        }
-        let firsts: Vec<Position> = targets
-            .iter()
-            .map(|&i| self.store().segs[i].first)
-            .collect();
-        let file = disk.create_new(&intent)?;
-        file.write_all_at(&format::encode_intent(&firsts), 0)?;
-        file.full_flush()?;
-        disk.flush_dir(&dir)?;
+        disk.open_or_create(&intent)?;
 
         // Newest first: a chunk frame always comes before every save that names it, so each
         // save is marked reclaimed before its chunks can go, and a kill between two rewrites
@@ -237,7 +240,7 @@ impl Log {
             buf: Vec::new(),
             crc: 0,
         };
-        let mut header = [0; format::SEGMENT_HEADER];
+        let mut header = [0; segment::SEGMENT_HEADER];
         file.read_exact_at(&mut header, 0)?;
         let mut old_crc = format::crc(&header);
         writer.put(&header, true)?;
@@ -304,7 +307,7 @@ impl Log {
             start: writer.at(),
             ..footer
         };
-        writer.put(&format::encode_footer(&new_footer), false)?;
+        writer.put(&segment::encode_footer(&new_footer), false)?;
         writer.drain()?;
         out.full_flush()?;
         disk.rename(&temp, &path)?;

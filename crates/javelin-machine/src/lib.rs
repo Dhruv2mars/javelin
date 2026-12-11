@@ -62,8 +62,10 @@
 //! - [`Budget`]: materialized entries per machine, reservations, the pressure order.
 //! - [`Controller`], [`Slots`], [`LimitsFile`]: adaptive limits.
 //! - [`trash`]: the trash queue with the byte check; [`hibernate`]: hibernation and reopen;
-//!   [`scope`]: sparse scope; [`procs`]: who is using a folder or a file.
+//!   [`scope`]: sparse scope; [`procs`]: who is using a folder or a file; [`at`]: file
+//!   operations anchored at a trusted root, never through a linked parent.
 
+pub mod at;
 mod base;
 mod budget;
 mod clone;
