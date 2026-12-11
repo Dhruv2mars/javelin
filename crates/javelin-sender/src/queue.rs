@@ -168,29 +168,35 @@ impl QueueFolder {
     /// make sure the Layer has an item. Usually a single `open` that finds the item there.
     /// Never flushed: a checkpoint keeps its one flush, and an item lost in a power cut is
     /// recreated by `repair`. Returns whether it created the item.
-    pub fn ensure_layer_item(&self, _save_lock: &FileLock, layer: LayerId) -> io::Result<bool> {
+    pub fn ensure_layer_item(&self, save_lock: &FileLock, layer: LayerId) -> io::Result<bool> {
         let name = ItemName::Layer(layer);
-        let path = self.item(name);
-        let created = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(&self.queue)?;
-                match OpenOptions::new().write(true).create_new(true).open(&path) {
-                    Ok(_) => true,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
         // A parked Layer stays parked: new saves must not put it back where it would wake the
-        // OS job only to be parked again.
+        // OS job only to be parked again. Checked first, so no marker is ever made for it;
+        // park and unpark take the same lock, so the answer holds until this returns.
         if self.parked_path(name).exists() {
-            remove_if_present(&path)?;
+            hook("parked", save_lock);
             return Ok(false);
         }
-        Ok(created)
+        let path = self.item(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.create_queue_dir()?;
+                match OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Creates the queue folder, durable from the start: a sent mark flushed into it must not
+    /// vanish with a folder entry that was never flushed.
+    fn create_queue_dir(&self) -> io::Result<()> {
+        create_durable_dir(&self.queue)
     }
 
     /// A checkpoint's request to send the Layer's log through `through` at once. Under the save
@@ -205,7 +211,7 @@ impl QueueFolder {
         if self.parked_path(name).exists() {
             return Ok(());
         }
-        fs::create_dir_all(&self.queue)?;
+        self.create_queue_dir()?;
         fs::write(self.item(name), through.get().to_string())
     }
 
@@ -249,7 +255,7 @@ impl QueueFolder {
             request.action = existing_request.action;
             replaced = true;
         }
-        fs::create_dir_all(&self.queue)?;
+        self.create_queue_dir()?;
         write_atomic(&self.item(name), &encode(&request.freeze(), false), true)?;
         Ok(QueuedPublish {
             action: request.action,
@@ -262,8 +268,10 @@ impl QueueFolder {
     }
 
     /// Freezes a queued Publish before its first send: sets and flushes the "sent" mark. Under
-    /// the save lock, so every drainer sends the same frozen request. Returns the item and
-    /// whether it was already sent before this call.
+    /// the save lock, so every drainer sends the same frozen request. A sent mark already
+    /// visible may be one a killed drainer renamed into place before its folder flush, so it
+    /// is flushed here before anyone trusts it. Returns the item and whether it was already
+    /// sent before this call.
     pub(crate) fn mark_sent(
         &self,
         _save_lock: &FileLock,
@@ -273,7 +281,9 @@ impl QueueFolder {
             return Ok(None);
         };
         let was_sent = item.sent;
-        if !was_sent {
+        if was_sent {
+            flush_dir(&self.queue)?;
+        } else {
             write_atomic(
                 &self.item(ItemName::Publish(layer)),
                 &encode(&item.request, true),
@@ -282,6 +292,41 @@ impl QueueFolder {
             item.sent = true;
         }
         Ok(Some((item, was_sent)))
+    }
+
+    /// Removes a Publish once its outcome is known, only if the queue still holds the exact
+    /// frozen request that produced it: a late answer never removes a newer Publish.
+    pub(crate) fn remove_publish_if(
+        &self,
+        _save_lock: &FileLock,
+        layer: LayerId,
+        frozen: &FrozenRequest,
+    ) -> io::Result<bool> {
+        if !self.holds_frozen(layer, frozen)? {
+            return Ok(false);
+        }
+        self.remove(ItemName::Publish(layer))?;
+        Ok(true)
+    }
+
+    /// Parks a Publish for the outcome of the exact frozen request it still holds.
+    pub(crate) fn park_publish_if(
+        &self,
+        save_lock: &FileLock,
+        layer: LayerId,
+        frozen: &FrozenRequest,
+        why: &Why,
+    ) -> io::Result<bool> {
+        if !self.holds_frozen(layer, frozen)? {
+            return Ok(false);
+        }
+        self.park(save_lock, ItemName::Publish(layer), why)
+    }
+
+    fn holds_frozen(&self, layer: LayerId, frozen: &FrozenRequest) -> io::Result<bool> {
+        Ok(self
+            .read_publish(layer)?
+            .is_some_and(|item| item.sent && item.request == *frozen))
     }
 
     pub fn contains(&self, name: ItemName) -> bool {
@@ -337,10 +382,11 @@ impl QueueFolder {
         remove_if_present(&self.item(name))
     }
 
-    /// Moves an item to the unsendable folder with its reason. The reason is written first, so
-    /// a parked item always has one. Returns false if the item was already gone.
-    pub fn park(&self, name: ItemName, why: &Why) -> io::Result<bool> {
-        fs::create_dir_all(&self.unsendable)?;
+    /// Moves an item to the unsendable folder with its reason, under the Layer's save lock so
+    /// it never interleaves with a save's item check. The reason is written first, so a parked
+    /// item always has one. Returns false if the item was already gone.
+    pub fn park(&self, _save_lock: &FileLock, name: ItemName, why: &Why) -> io::Result<bool> {
+        create_durable_dir(&self.unsendable)?;
         let text = serde_json::to_vec(why).map_err(io::Error::other)?;
         write_atomic(&self.why_path(name), &text, false)?;
         match fs::rename(self.item(name), self.parked_path(name)) {
@@ -394,11 +440,13 @@ impl QueueFolder {
 
     /// Signing in again: items parked for an expired sign-in or a missing route go back to
     /// the queue folder. Conflicts, refusals and diverged Layers stay. Returns the count.
-    pub fn restore_unsendable(&self) -> io::Result<usize> {
+    /// Each under its Layer's save lock.
+    pub fn restore_unsendable(&self, logs: &dyn LayerLogs) -> io::Result<usize> {
         let mut restored = 0;
         for (name, why) in self.parked()? {
             if matches!(why.reason, ParkReason::Unauthorized | ParkReason::NoRoute) {
-                self.unpark(name)?;
+                let lock = FileLock::acquire(&logs.save_lock(name.layer()))?;
+                self.unpark(&lock, name)?;
                 restored += 1;
             }
         }
@@ -406,9 +454,9 @@ impl QueueFolder {
     }
 
     /// Moves one parked item back to the queue folder (after the agent or recovery settled
-    /// what parked it).
-    pub fn unpark(&self, name: ItemName) -> io::Result<()> {
-        fs::create_dir_all(&self.queue)?;
+    /// what parked it). Under the Layer's save lock.
+    pub fn unpark(&self, _save_lock: &FileLock, name: ItemName) -> io::Result<()> {
+        self.create_queue_dir()?;
         match fs::rename(self.parked_path(name), self.item(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -435,6 +483,68 @@ impl QueueFolder {
         }
         Ok(created)
     }
+}
+
+/// Test hooks: a point inside an operation where a test runs another actor's step, and a
+/// record of every folder flush, so ordering and durability are checked without timing.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::{cell::RefCell, path::PathBuf};
+
+    use javelin_os::FileLock;
+
+    /// Runs with the point's name and the save lock the operation holds there.
+    type Hook = Box<dyn FnMut(&'static str, &FileLock)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+        static FLUSHED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn set_hook(hook: impl FnMut(&'static str, &FileLock) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn hook(point: &'static str, lock: &FileLock) {
+        let taken = HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = taken {
+            hook(point, lock);
+            HOOK.with(|slot| {
+                slot.borrow_mut().get_or_insert(hook);
+            });
+        }
+    }
+
+    pub(crate) fn flushed(dir: &std::path::Path) {
+        FLUSHED.with(|list| list.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    pub(crate) fn take_flushed() -> Vec<PathBuf> {
+        FLUSHED.with(|list| std::mem::take(&mut *list.borrow_mut()))
+    }
+}
+
+fn hook(_point: &'static str, _lock: &FileLock) {
+    #[cfg(test)]
+    probe::hook(_point, _lock);
+}
+
+/// Creates a folder and flushes its parent, so the folder's own entry survives a power loss.
+fn create_durable_dir(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    match dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => flush_dir(parent),
+        None => Ok(()),
+    }
+}
+
+fn flush_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    probe::flushed(dir);
+    javelin_os::flush_dir(dir)
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -562,7 +672,7 @@ mod tests {
         let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
         queue.ensure_layer_item(&lock, layer).unwrap();
         let why = Why::new(ParkReason::Unauthorized, "unauthorized", "sign in");
-        assert!(queue.park(ItemName::Layer(layer), &why).unwrap());
+        assert!(queue.park(&lock, ItemName::Layer(layer), &why).unwrap());
         assert!(queue.is_empty().unwrap());
         assert!(!queue.ensure_layer_item(&lock, layer).unwrap());
         assert!(queue.is_empty().unwrap());
@@ -573,11 +683,14 @@ mod tests {
         queue.queue_publish(&lock, &request(other, 1)).unwrap();
         queue
             .park(
+                &lock,
                 ItemName::Publish(other),
                 &Why::new(ParkReason::Conflict, "conflict", "src/a.rs"),
             )
             .unwrap();
-        assert_eq!(queue.restore_unsendable().unwrap(), 1);
+        drop(lock);
+        assert_eq!(queue.restore_unsendable(&logs).unwrap(), 1);
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
         assert!(queue.contains(ItemName::Layer(layer)));
         assert!(!queue.contains(ItemName::Publish(other)));
         assert_eq!(queue.parked().unwrap().len(), 1);
@@ -674,6 +787,56 @@ mod tests {
             [behind]
         );
         assert_eq!(queue.repair(&logs).unwrap(), 0);
+    }
+
+    #[test]
+    fn signing_in_during_a_save_never_strands_the_layers_item() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        queue.ensure_layer_item(&lock, layer).unwrap();
+        let why = Why::new(ParkReason::Unauthorized, "unauthorized", "sign in");
+        queue.park(&lock, ItemName::Layer(layer), &why).unwrap();
+        // The sign-in's unpark lands where a save has seen the parked item.
+        let other = queue.clone();
+        probe::set_hook(move |_, held| other.unpark(held, ItemName::Layer(layer)).unwrap());
+        queue.ensure_layer_item(&lock, layer).unwrap();
+        probe::set_hook(|_, _| {});
+        assert!(queue.contains(ItemName::Layer(layer)));
+    }
+
+    #[test]
+    fn the_queue_folder_is_durable_from_its_creation() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        probe::take_flushed();
+        queue.ensure_layer_item(&lock, layer).unwrap();
+        let parent = queue.queue_dir().parent().unwrap().to_path_buf();
+        assert!(probe::take_flushed().contains(&parent));
+    }
+
+    #[test]
+    fn a_sent_mark_found_visible_is_made_durable_before_it_is_trusted() {
+        let (_dir, queue, logs) = setup();
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        let lock = FileLock::acquire(&logs.save_lock(layer)).unwrap();
+        let frozen = request(layer, 1).freeze();
+        // A drainer killed after renaming the sent mark into place, before the folder flush.
+        fs::create_dir_all(queue.queue_dir()).unwrap();
+        write_atomic(
+            &queue.item(ItemName::Publish(layer)),
+            &encode(&frozen, true),
+            false,
+        )
+        .unwrap();
+        probe::take_flushed();
+        let (item, was_sent) = queue.mark_sent(&lock, layer).unwrap().unwrap();
+        assert!(was_sent && item.sent);
+        assert!(probe::take_flushed().contains(&queue.queue_dir().to_path_buf()));
     }
 
     #[cfg(unix)]

@@ -3,9 +3,8 @@
 use javelin_model::{ActionId, ContentId, DeviceId, LayerId, Mode, Position, RepoPath};
 use javelin_sender::{
     Appended, Batch, Change, Chunk, Entry, Frame, LayerFrames, Node, NodeError, PublishOutcome,
-    PublishRequest, Registered, Seal, SealOutcome, SuffixUpload, Tail,
+    PublishRequest, Registered, Tail,
     mock::{Faults, MockNode},
-    suffix_hash,
 };
 
 fn id() -> ActionId {
@@ -317,17 +316,14 @@ fn faults_unreachable_refused_and_a_lost_acknowledgement() {
         ..Faults::default()
     })
     .unwrap();
-    assert!(matches!(
-        node.layer_tail(layer),
-        Err(NodeError::Unreachable(_))
-    ));
+    assert!(matches!(node.resolve(id()), Err(NodeError::Unreachable(_))));
     node.set_faults(Faults {
         unauthorized: true,
         ..Faults::default()
     })
     .unwrap();
     assert!(matches!(
-        node.layer_tail(layer),
+        node.resolve(id()),
         Err(NodeError::Unauthorized(_))
     ));
     node.set_faults(Faults {
@@ -336,7 +332,7 @@ fn faults_unreachable_refused_and_a_lost_acknowledgement() {
     })
     .unwrap();
     assert_eq!(
-        refused_code(node.layer_tail(layer).unwrap_err()),
+        refused_code(node.resolve(id()).unwrap_err()),
         "storage_failed"
     );
 
@@ -375,64 +371,7 @@ fn a_folder_backed_node_is_one_node_for_every_opener() {
         })
         .unwrap();
     assert!(matches!(
-        first.layer_tail(layer),
+        first.resolve(id()),
         Err(NodeError::Unreachable(_))
-    ));
-}
-
-#[test]
-fn the_offline_suffix_seal_stashes_the_node_tail_and_replays_by_recovery_id() {
-    let node = MockNode::in_memory();
-    let (device, layer) = (DeviceId::generate().unwrap(), LayerId::generate().unwrap());
-    let mut held = frames(1, &["a", "b", "cp", "d", "e"]);
-    held[2].checkpoint = Some(ContentId::of(b"state-3"));
-    node.upload_batch(&batch(device, layer, 0, held)).unwrap();
-    let tail = node.layer_tail(layer).unwrap();
-    assert_eq!(tail.position, Position(5));
-
-    let recovery = id();
-    let suffix = frames(4, &["D", "E", "F"]);
-    node.upload_suffix(&SuffixUpload {
-        recovery,
-        device,
-        layer,
-        checkpoint: Position(3),
-        frames: suffix.clone(),
-    })
-    .unwrap();
-    let hashes: Vec<ContentId> = suffix.iter().map(|f| f.hash).collect();
-    let seal = Seal {
-        recovery,
-        device,
-        layer,
-        checkpoint: Position(3),
-        expected_tail: tail,
-        last: Position(6),
-        suffix_hash: suffix_hash(&hashes),
-    };
-    let sealed = SealOutcome::Sealed {
-        tail: Position(6),
-        stashed: 2,
-    };
-    assert_eq!(node.seal_suffix(&seal).unwrap(), sealed);
-    assert_eq!(node.seal_suffix(&seal).unwrap(), sealed);
-    let now: Vec<Vec<u8>> = node
-        .frames(layer)
-        .unwrap()
-        .into_iter()
-        .map(|f| f.bytes)
-        .collect();
-    assert_eq!(now, [&b"a"[..], b"b", b"cp", b"D", b"E", b"F"]);
-    assert_eq!(node.stash().unwrap()[0].frames.len(), 2);
-
-    // A seal that expected another tail is told the tail moved.
-    let stale = Seal {
-        recovery: id(),
-        expected_tail: tail,
-        ..seal
-    };
-    assert!(matches!(
-        node.seal_suffix(&stale).unwrap(),
-        SealOutcome::TailMoved { .. }
     ));
 }

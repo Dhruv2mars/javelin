@@ -70,7 +70,13 @@ pub struct Identity {
 
 impl Identity {
     /// The identity of what `path` names (never following a link), or `None` if nothing is there.
+    /// The same form [`crate::at::Stat::identity`] gives.
     pub fn of(path: &Path) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            Ok(crate::at::lstat(path)?.map(|stat| stat.identity()))
+        }
+        #[cfg(not(unix))]
         match fs::symlink_metadata(path) {
             Ok(meta) => Ok(Some(Self::from_meta(&meta))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -87,8 +93,12 @@ impl Identity {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            #[cfg(target_vendor = "apple")]
+            let dev = u64::from(meta.dev() as u32);
+            #[cfg(not(target_vendor = "apple"))]
+            let dev = meta.dev();
             Self {
-                dev: meta.dev(),
+                dev,
                 ino: meta.ino(),
                 born,
             }
@@ -126,13 +136,19 @@ impl Expected {
 
 /// The byte check an item carries: the path-to-hash list of files it covers (paths relative to
 /// the item's root), the disposable build and cache folders where only listed files are
-/// checked, and where mismatches go: the Layer's stash, moved under its save lock.
+/// checked, and where mismatches go: the Layer's stash, moved under its save lock. Both paths
+/// must lie inside the machine's Javelin folder; a record naming anything else is refused.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ByteCheck {
     pub files: BTreeMap<RepoPath, Expected>,
     pub disposable: BTreeSet<RepoPath>,
     pub stash: PathBuf,
     pub save_lock: PathBuf,
+    /// A hibernation's Layer folder. When the Layer has been reopened by the time a mismatch is
+    /// found, the file goes back into the live folder at its path (beside a taken name as a
+    /// recovery copy, never over it) rather than into the stash.
+    #[serde(default)]
+    pub live_folder: Option<PathBuf>,
 }
 
 impl ByteCheck {
@@ -149,13 +165,39 @@ pub enum Shape {
     /// One folder renamed whole; recovery tells the moved folder from a rebuilt one by identity.
     Folder { identity: Identity },
     /// Files an operation moves one by one (Update, Stack, narrow). Every path is listed before
-    /// the first move. `incoming` is what an Update put in place of each path, so its own
-    /// recovery can tell a finished swap from one not yet made.
+    /// the first move. `incoming` is what an Update put in place of each path.
     FileSet {
         paths: Vec<RepoPath>,
         #[serde(default)]
         incoming: BTreeMap<RepoPath, Expected>,
+        /// The item folder's own identity, recorded once it is made and before anything moves
+        /// into it; the drainer checks it before deleting anything.
+        #[serde(default)]
+        identity: Option<Identity>,
+        /// Each path's identity in the source before the move (a narrow's prefixes), so its
+        /// recovery recognises a finished move and never moves a path a tool recreated.
+        #[serde(default)]
+        sources: BTreeMap<RepoPath, Identity>,
+        /// Each staged incoming file's identity, recorded before the first exchange, so an
+        /// Update's recovery tells its own staging from displaced content.
+        #[serde(default)]
+        staged: BTreeMap<RepoPath, Identity>,
+        /// Paths an Update left alone because a process maps them writable, with their old and
+        /// intended states. Written before the item may drain; recovery hands them back.
+        #[serde(default)]
+        skipped: Vec<SkipRecord>,
     },
+}
+
+/// One skipped path, as the trash record keeps it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SkipRecord {
+    pub path: RepoPath,
+    /// The reference state it had (None: untracked).
+    pub old: Option<Expected>,
+    /// The state the Update meant to put there (None: a delete).
+    pub new: Option<Expected>,
+    pub pids: Vec<u32>,
 }
 
 /// One trash item's durable record, written and flushed before anything moves.

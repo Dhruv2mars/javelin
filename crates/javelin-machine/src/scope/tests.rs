@@ -175,15 +175,39 @@ fn the_default_rule_picks_full_or_sparse() {
 }
 
 #[test]
-fn the_marker_is_visible_and_says_how_much_is_missing() {
+fn the_marker_sits_in_the_reserved_folder_says_how_much_is_missing_and_spares_user_files() {
     let dir = tempfile::tempdir().unwrap();
+    let mine = [("javelin-sparse.txt", "mine"), ("sparse.txt", "also mine")];
+    write_tree(dir.path(), &mine);
     write_marker(dir.path(), 41_200).unwrap();
     let text = fs::read_to_string(dir.path().join(SPARSE_MARKER)).unwrap();
-    assert!(!SPARSE_MARKER.starts_with('.'));
     assert!(text.contains("41200 paths"));
+    // No repository path can name it, so capture never records it and no user file is it.
+    assert!(RepoPath::parse(SPARSE_MARKER).is_err());
+    assert!(RepoPath::parse(CONTROL_FOLDER).is_err());
+    // Anything else in the control folder stays when the marker goes.
+    write_tree(dir.path(), &[(".javelin/other", "kept")]);
     remove_marker(dir.path()).unwrap();
     remove_marker(dir.path()).unwrap();
     assert!(!dir.path().join(SPARSE_MARKER).exists());
+    let mut expected = BTreeMap::from(mine.map(|(p, c)| (p.to_string(), c.to_string())));
+    expected.insert(".javelin/other".to_string(), "kept".to_string());
+    assert_eq!(tree(dir.path()), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_control_folder_is_never_written_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_tree(elsewhere.path(), &[("sparse.txt", "theirs")]);
+    std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(CONTROL_FOLDER)).unwrap();
+    assert!(write_marker(dir.path(), 1).is_err());
+    let _ = remove_marker(dir.path());
+    assert_eq!(
+        tree(elsewhere.path()),
+        BTreeMap::from([("sparse.txt".to_string(), "theirs".to_string())])
+    );
 }
 
 struct Fixture {
@@ -415,4 +439,232 @@ fn a_narrow_cut_before_its_scope_is_recorded_is_undone() {
     assert_eq!(tree(&fixture.layout.paths.folder).len(), 4);
     assert!(fixture.layout.trash.list().unwrap().records.is_empty());
     assert_eq!(fs::read_dir(fixture.layout.trash.dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn widen_never_brings_back_a_file_deleted_inside_the_old_scope() {
+    let fixture = Fixture::new();
+    let folder = &fixture.layout.paths.folder;
+    // api/x was in scope and its m.rs was deleted; widening to api must not restore it.
+    write_tree(folder, &[("api/x/n.rs", "n")]);
+    widen(
+        &fixture.target(),
+        &sparse(&["api/x"]),
+        &[p("api")],
+        &mut content,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        tree(folder),
+        BTreeMap::from([
+            ("api/x/n.rs".to_string(), "n".to_string()),
+            ("api/y.rs".to_string(), "y".to_string()),
+        ])
+    );
+}
+
+#[test]
+fn narrow_takes_a_nested_or_repeated_prefix_once() {
+    let fixture = Fixture::new();
+    write_tree(&fixture.layout.paths.folder, &REPO);
+    let mut check = Check { blocked: vec![] };
+    let (scope, item) = narrow(
+        &fixture.target(),
+        &fixture.layout.trash,
+        &sparse(&["web", "api"]),
+        &[p("api/x"), p("api"), p("api/x/m.rs"), p("api")],
+        &no_children,
+        &mut check,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(listed(&scope), ["web"]);
+    let record = fixture.layout.trash.record(&item).unwrap().unwrap();
+    let Shape::FileSet { paths, .. } = &record.shape else {
+        panic!("{record:?}")
+    };
+    assert_eq!(paths, &[p("api")]);
+    assert_eq!(fixture.layout.drain().retired, [item]);
+    assert_eq!(tree(&fixture.layout.paths.folder).len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn widen_and_narrow_never_write_through_a_linked_folder() {
+    let fixture = Fixture::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let folder = &fixture.layout.paths.folder;
+    write_tree(folder, &[("web/a.ts", "a")]);
+    write_tree(elsewhere.path(), &[("x/m.rs", "outside")]);
+    std::os::unix::fs::symlink(elsewhere.path(), folder.join("api")).unwrap();
+    widen(
+        &fixture.target(),
+        &sparse(&["web"]),
+        &[p("api")],
+        &mut content,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let mut check = Check { blocked: vec![] };
+    let _ = narrow(
+        &fixture.target(),
+        &fixture.layout.trash,
+        &sparse(&["web", "api"]),
+        &[p("api/x")],
+        &no_children,
+        &mut check,
+        &mut |_| Ok(()),
+    );
+    fixture.layout.drain();
+    assert_eq!(
+        tree(elsewhere.path()),
+        BTreeMap::from([("x/m.rs".to_string(), "outside".to_string())])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn widen_and_narrow_hold_the_save_lock_while_they_change_the_layer() {
+    use crate::testkit::Paused;
+    let locked = |layout: &Layout| {
+        javelin_os::FileLock::try_acquire(&layout.paths.save_lock)
+            .unwrap()
+            .is_none()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &[("web/a.ts", "a")]);
+    let widening = Paused::start("widen", dir.path(), "widen:merged");
+    assert!(locked(&layout));
+    widening.resume();
+    assert!(!locked(&layout));
+    assert_eq!(tree(&layout.paths.folder).len(), 4);
+
+    write_tree(&layout.paths.folder, &[("api/scratch.txt", "untracked")]);
+    let narrowing = Paused::start("narrow", dir.path(), "narrow:recorded");
+    assert!(locked(&layout));
+    narrowing.resume();
+    assert!(!locked(&layout));
+    assert!(tree(&layout.paths.folder).is_empty());
+}
+
+/// After a kill in a scope change: recovery, then the drainer; every file is back in the
+/// Layer, or in the stash, or was a tracked file the byte check matched.
+#[cfg(unix)]
+fn settle_scope(dir: &std::path::Path, layout: &Layout, before: &Scope, point: &str) -> Scope {
+    use crate::testkit::{recorded_scope, scope_content, scope_paths, scope_target};
+    let (staging, intent) = scope_paths(dir);
+    let target = scope_target(layout, &staging, &intent);
+    let recorded = recorded_scope(dir, before.clone());
+    recover(
+        &target,
+        &layout.trash,
+        &recorded,
+        &mut scope_content,
+        &mut |scope| crate::testkit::record_scope(dir, scope),
+    )
+    .unwrap();
+    let recovery = layout.trash.recover().unwrap();
+    assert!(recovery.refused.is_empty(), "{point}: {recovery:?}");
+    let report = layout.drain();
+    assert!(
+        report.unrecorded.is_empty() && report.refused.is_empty(),
+        "{point}: {report:?}"
+    );
+    assert!(!intent.exists() && !staging.exists(), "{point}");
+    assert!(
+        layout.trash.list().unwrap().records.is_empty(),
+        "{point}: {:?}",
+        layout.trash.list()
+    );
+    assert_eq!(
+        fs::read_dir(layout.trash.dir()).unwrap().count(),
+        0,
+        "{point}"
+    );
+    recorded_scope(dir, before.clone())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_widen_killed_at_any_step_ends_widened_with_every_local_file() {
+    for point in ["widen:merged#1", "widen:committed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::at(dir.path());
+        write_tree(
+            &layout.paths.folder,
+            &[("web/a.ts", "a"), ("api/x/n.rs", "written locally")],
+        );
+        assert!(
+            crate::testkit::run_killed("widen", dir.path(), point),
+            "{point}"
+        );
+        let scope = settle_scope(dir.path(), &layout, &sparse(&["web"]), point);
+        assert_eq!(listed(&scope), ["api", "web"], "{point}");
+        let got = tree(&layout.paths.folder);
+        assert_eq!(got.len(), 4, "{point}: {got:?}");
+        assert_eq!(got["api/x/n.rs"], "written locally", "{point}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_narrow_killed_at_any_step_loses_no_file() {
+    let before = sparse(&["web", "api"]);
+    for point in [
+        "narrow:intent",
+        "fileset:recorded",
+        "fileset:made",
+        "narrow:recorded",
+        "narrow:committed",
+        "narrow:moved#1",
+        "narrow:moved#2",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::at(dir.path());
+        write_tree(&layout.paths.folder, &REPO);
+        write_tree(&layout.paths.folder, &[("api/scratch.txt", "untracked")]);
+        assert!(
+            crate::testkit::run_killed("narrow", dir.path(), point),
+            "{point}"
+        );
+        let scope = settle_scope(dir.path(), &layout, &before, point);
+        let folder = tree(&layout.paths.folder);
+        let stash = tree(&layout.paths.stash);
+        if scope == before {
+            assert_eq!(folder.len(), 5, "{point}: {folder:?}");
+            assert!(stash.is_empty(), "{point}: {stash:?}");
+        } else {
+            assert_eq!(listed(&scope), Vec::<String>::new(), "{point}");
+            assert!(folder.is_empty(), "{point}: {folder:?}");
+            assert_eq!(
+                stash,
+                BTreeMap::from([("api/scratch.txt".to_string(), "untracked".to_string())]),
+                "{point}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_prefix_recreated_after_its_move_is_left_in_the_layer_by_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = Layout::at(dir.path());
+    write_tree(&layout.paths.folder, &REPO);
+    assert!(crate::testkit::run_killed(
+        "narrow",
+        dir.path(),
+        "narrow:moved#1"
+    ));
+    // api moved to the trash; a tool recreates it before recovery runs.
+    assert!(!layout.paths.folder.join("api/y.rs").exists());
+    write_tree(&layout.paths.folder, &[("api/new.rs", "recreated")]);
+    settle_scope(dir.path(), &layout, &sparse(&["web", "api"]), "moved#1");
+    assert_eq!(
+        tree(&layout.paths.folder),
+        BTreeMap::from([("api/new.rs".to_string(), "recreated".to_string())])
+    );
+    assert!(tree(&layout.paths.stash).is_empty());
 }

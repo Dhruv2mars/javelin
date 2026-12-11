@@ -43,19 +43,23 @@ impl FileLock {
         }
     }
 
-    /// Tries for the exclusive lock until `wait` has passed, polling about every millisecond.
-    /// For short waits only (a hook's 5 ms try for the save lock).
+    /// Tries for the exclusive lock at once, then about every millisecond until `wait` has
+    /// passed. No try starts after the deadline, so a lock freed later is never taken. For
+    /// short waits only (a hook's 5 ms try for the save lock).
     pub fn acquire_within(path: &Path, wait: Duration) -> io::Result<Option<Self>> {
         let deadline = Instant::now() + wait;
         loop {
             if let Some(lock) = Self::try_acquire(path)? {
                 return Ok(Some(lock));
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep((deadline - now).min(Duration::from_millis(1)));
+            std::thread::sleep(left.min(Duration::from_millis(1)));
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
         }
     }
 

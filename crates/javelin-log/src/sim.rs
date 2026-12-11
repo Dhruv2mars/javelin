@@ -33,6 +33,18 @@ struct Inode {
 
 type Node = Arc<Mutex<Inode>>;
 
+/// A kind of mutating call, to count it or crash on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Call {
+    Write,
+    SetLen,
+    FullFlush,
+    Create,
+    Rename,
+    Remove,
+    FlushDir,
+}
+
 #[derive(Default)]
 struct State {
     live: BTreeMap<PathBuf, Node>,
@@ -40,6 +52,8 @@ struct State {
     dirs: Vec<PathBuf>,
     mutations: u64,
     crash_at: Option<(u64, usize)>,
+    crash_on: Option<(Call, u64)>,
+    calls: Vec<Call>,
     dead: bool,
     locks: BTreeMap<PathBuf, u64>,
     epoch: u64,
@@ -77,6 +91,28 @@ impl Sim {
         state.crash_at = Some((state.mutations + n, cut));
     }
 
+    /// Makes the next `call` of this kind the crash (it does nothing), and every later call fail.
+    pub(crate) fn crash_on(&self, call: Call) {
+        self.crash_on_nth(call, 0);
+    }
+
+    /// Makes the n-th `call` of this kind from now (0: the next one) the crash.
+    pub(crate) fn crash_on_nth(&self, call: Call, n: u64) {
+        let mut state = lock(&self.0);
+        let seen = state.calls.iter().filter(|&&c| c == call).count() as u64;
+        state.crash_on = Some((call, seen + n));
+    }
+
+    /// How many calls of this kind were made so far.
+    pub(crate) fn count(&self, call: Call) -> u64 {
+        lock(&self.0).calls.iter().filter(|&&c| c == call).count() as u64
+    }
+
+    /// File and folder flushes made so far.
+    pub(crate) fn flushes(&self) -> u64 {
+        self.count(Call::FullFlush) + self.count(Call::FlushDir)
+    }
+
     pub(crate) fn has_crashed(&self) -> bool {
         lock(&self.0).dead
     }
@@ -86,6 +122,7 @@ impl Sim {
         let mut state = lock(&self.0);
         state.dead = false;
         state.crash_at = None;
+        state.crash_on = None;
         state.locks.clear();
         state.epoch += 1;
     }
@@ -118,6 +155,7 @@ impl Sim {
         // Inodes no name reaches are gone; open handles to them died with the process.
         state.dead = false;
         state.crash_at = None;
+        state.crash_on = None;
         state.locks.clear();
         state.epoch += 1;
     }
@@ -173,13 +211,19 @@ impl Sim {
     }
 
     /// Counts one mutating call; `Some(cut)` when this call is the crash.
-    fn mutate(&self) -> io::Result<Option<usize>> {
+    fn mutate(&self, call: Call) -> io::Result<Option<usize>> {
         let mut state = lock(&self.0);
         if state.dead {
             return Err(crashed());
         }
         let this = state.mutations;
         state.mutations += 1;
+        let nth = state.calls.iter().filter(|&&c| c == call).count() as u64;
+        state.calls.push(call);
+        if state.crash_on == Some((call, nth)) {
+            state.dead = true;
+            return Ok(Some(0));
+        }
         match state.crash_at {
             Some((at, cut)) if at == this => {
                 state.dead = true;
@@ -215,7 +259,7 @@ impl DiskFile for SimFile {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        let crash = self.sim.mutate()?;
+        let crash = self.sim.mutate(Call::Write)?;
         let bytes = match crash {
             Some(cut) => &buf[..cut.min(buf.len())],
             None => buf,
@@ -233,7 +277,7 @@ impl DiskFile for SimFile {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        if self.sim.mutate()?.is_some() {
+        if self.sim.mutate(Call::SetLen)?.is_some() {
             return Err(crashed());
         }
         lock(&self.node).data.resize(len as usize, 0);
@@ -241,7 +285,7 @@ impl DiskFile for SimFile {
     }
 
     fn full_flush(&self) -> io::Result<()> {
-        if self.sim.mutate()?.is_some() {
+        if self.sim.mutate(Call::FullFlush)?.is_some() {
             return Err(crashed());
         }
         let mut inode = lock(&self.node);
@@ -288,7 +332,7 @@ impl Disk for Sim {
             self.check()?;
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        if self.mutate()?.is_some() {
+        if self.mutate(Call::Create)?.is_some() {
             return Err(crashed());
         }
         let node = Node::default();
@@ -307,7 +351,7 @@ impl Disk for Sim {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        if self.mutate()?.is_some() {
+        if self.mutate(Call::Rename)?.is_some() {
             return Err(crashed());
         }
         let mut state = lock(&self.0);
@@ -317,7 +361,7 @@ impl Disk for Sim {
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        if self.mutate()?.is_some() {
+        if self.mutate(Call::Remove)?.is_some() {
             return Err(crashed());
         }
         lock(&self.0)
@@ -328,7 +372,7 @@ impl Disk for Sim {
     }
 
     fn flush_dir(&self, dir: &Path) -> io::Result<()> {
-        if self.mutate()?.is_some() {
+        if self.mutate(Call::FlushDir)?.is_some() {
             return Err(crashed());
         }
         let mut state = lock(&self.0);

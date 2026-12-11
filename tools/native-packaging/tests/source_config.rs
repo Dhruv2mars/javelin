@@ -38,30 +38,6 @@ fn build_uses_source_cargo_config_instead_of_caller_config() {
     )
     .unwrap();
     fs::write(source.join("LICENSE"), "fixture license\n").unwrap();
-    // Supply the other inputs required by the production source fingerprint.
-    for package in [
-        "javelin-capture",
-        "javelin-cli",
-        "javelin-collaboration",
-        "javelin-control",
-        "javelin-identity",
-        "javelin-log",
-        "javelin-machine",
-        "javelin-merge",
-        "javelin-model",
-        "javelin-node",
-        "javelin-node-cloudflare",
-        "javelin-node-worker",
-        "javelin-os",
-        "javelin-protocol",
-        "javelin-sender",
-        "javelin-stack",
-    ] {
-        let dir = source.join("crates").join(package);
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("Cargo.toml"), "# fingerprint fixture\n").unwrap();
-        fs::write(dir.join("LICENSE"), "fixture license\n").unwrap();
-    }
     let before = build::source_files_hash(&source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_javelin-pack"))
         .current_dir(&caller)

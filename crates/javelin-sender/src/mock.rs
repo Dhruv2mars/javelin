@@ -22,9 +22,8 @@ use javelin_os::{FileLock, write_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{
-    Appended, Batch, BatchResult, CheckpointMark, Chunk, Frame, FrozenRequest, LayerFrames,
-    LayerOutcome, Node, NodeError, PublishOutcome, PublishRequest, Registered, Seal, SealOutcome,
-    SuffixUpload, Tail,
+    Appended, Batch, BatchResult, Chunk, Frame, FrozenRequest, LayerFrames, LayerOutcome, Node,
+    NodeError, PublishOutcome, PublishRequest, Registered, Tail,
 };
 
 pub const OPERATION_ID_REUSED: &str = "operation_id_reused";
@@ -32,8 +31,7 @@ pub const FRAME_CHECKSUM_MISMATCH: &str = "frame_checksum_mismatch";
 pub const CONTENT_HASH_MISMATCH: &str = "content_hash_mismatch";
 pub const CONTENT_MISSING: &str = "content_missing";
 pub const MALFORMED_BATCH: &str = "malformed_batch";
-pub const LOG_BEHIND: &str = "log_behind";
-pub const SUFFIX_MISMATCH: &str = "suffix_mismatch";
+pub const LOG_BEHIND: &str = crate::node::LOG_BEHIND;
 
 /// Which calls a hold or a lost acknowledgement applies to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,14 +96,6 @@ pub struct VersionRecord {
     pub paths: Vec<RepoPath>,
 }
 
-/// Node records an offline-suffix seal moved out of a Layer's tail. Kept, never spliced in.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct StashRecord {
-    pub layer: LayerId,
-    pub recovery: ActionId,
-    pub frames: Vec<Frame>,
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct NodeLayer {
     writer: Option<DeviceId>,
@@ -123,14 +113,6 @@ struct PublishRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Slot {
-    layer: LayerId,
-    device: DeviceId,
-    checkpoint: Position,
-    frames: BTreeMap<Position, Frame>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Bytes(#[serde(with = "crate::hex")] Vec<u8>);
 
 #[derive(Default, Serialize, Deserialize)]
@@ -143,9 +125,6 @@ struct State {
     chunks: BTreeMap<ContentId, Bytes>,
     publishes: BTreeMap<ActionId, PublishRecord>,
     versions: Vec<VersionRecord>,
-    slots: BTreeMap<ActionId, Slot>,
-    seals: BTreeMap<ActionId, (ContentId, SealOutcome)>,
-    stash: Vec<StashRecord>,
     batch_log: Vec<BatchRecord>,
     received_publishes: Vec<Bytes>,
 }
@@ -261,10 +240,6 @@ impl MockNode {
 
     pub fn versions(&self) -> io::Result<Vec<VersionRecord>> {
         self.read(|state| state.versions.clone())
-    }
-
-    pub fn stash(&self) -> io::Result<Vec<StashRecord>> {
-        self.read(|state| state.stash.clone())
     }
 
     /// The most uploads this process saw in flight for one Layer at once.
@@ -700,110 +675,6 @@ impl State {
         }
         self.settle(action).map(Some)
     }
-
-    fn suffix(&mut self, upload: &SuffixUpload) -> Result<(), NodeError> {
-        let Some(first) = upload.frames.first() else {
-            return Ok(());
-        };
-        check_frames(self, Position(first.position.get() - 1), &upload.frames)?;
-        if first.position <= upload.checkpoint {
-            return Err(NodeError::refused(
-                MALFORMED_BATCH,
-                "the suffix starts at or before its checkpoint",
-            ));
-        }
-        let slot = self.slots.entry(upload.recovery).or_insert_with(|| Slot {
-            layer: upload.layer,
-            device: upload.device,
-            checkpoint: upload.checkpoint,
-            frames: BTreeMap::new(),
-        });
-        if (slot.layer, slot.device, slot.checkpoint)
-            != (upload.layer, upload.device, upload.checkpoint)
-        {
-            return Err(reused(upload.recovery));
-        }
-        for frame in &upload.frames {
-            if let Some(held) = slot.frames.get(&frame.position)
-                && held.hash != frame.hash
-            {
-                return Err(reused(upload.recovery));
-            }
-            slot.frames.insert(frame.position, frame.clone());
-        }
-        Ok(())
-    }
-
-    fn seal(&mut self, seal: &Seal) -> Result<SealOutcome, NodeError> {
-        let mut digest = Vec::new();
-        for bytes in [
-            seal.device.as_bytes().as_slice(),
-            seal.layer.as_bytes(),
-            &seal.checkpoint.get().to_le_bytes(),
-            &seal.last.get().to_le_bytes(),
-            seal.suffix_hash.as_bytes(),
-        ] {
-            digest.extend_from_slice(bytes);
-        }
-        let digest = ContentId::of(&digest);
-        if let Some((seen, outcome)) = self.seals.get(&seal.recovery) {
-            return if *seen == digest {
-                Ok(*outcome)
-            } else {
-                Err(reused(seal.recovery))
-            };
-        }
-        let tail = tail_of(self.layers.get(&seal.layer));
-        if tail != seal.expected_tail {
-            return Ok(SealOutcome::TailMoved { tail });
-        }
-        let frames: Vec<Frame> = self
-            .slots
-            .get(&seal.recovery)
-            .map(|slot| slot.frames.values().cloned().collect())
-            .unwrap_or_default();
-        let contiguous = frames
-            .iter()
-            .enumerate()
-            .all(|(i, f)| f.position.get() == seal.checkpoint.get() + 1 + i as u64);
-        let last = frames.last().map_or(seal.checkpoint, |f| f.position);
-        let hashes: Vec<ContentId> = frames.iter().map(|f| f.hash).collect();
-        if !contiguous
-            || last != seal.last
-            || crate::suffix::suffix_hash(&hashes) != seal.suffix_hash
-        {
-            return Err(NodeError::refused(
-                SUFFIX_MISMATCH,
-                "the side slot does not hold the sealed suffix",
-            ));
-        }
-        let layer = self.layers.entry(seal.layer).or_default();
-        let at = seal.checkpoint.get() as usize;
-        if at > layer.frames.len() || (at > 0 && layer.frames[at - 1].checkpoint.is_none()) {
-            return Err(NodeError::refused(
-                SUFFIX_MISMATCH,
-                "the node holds no checkpoint there",
-            ));
-        }
-        let moved = layer.frames.split_off(at);
-        layer.frames.extend(frames);
-        layer.writer = Some(seal.device);
-        let stashed = moved.len() as u64;
-        if !moved.is_empty() {
-            self.stash.push(StashRecord {
-                layer: seal.layer,
-                recovery: seal.recovery,
-                frames: moved,
-            });
-        }
-        self.slots.remove(&seal.recovery);
-        let outcome = SealOutcome::Sealed {
-            tail: last,
-            stashed,
-        };
-        self.seals.insert(seal.recovery, (digest, outcome));
-        Ok(outcome)
-    }
 }
 
 impl Node for MockNode {
@@ -848,29 +719,6 @@ impl Node for MockNode {
         })
     }
 
-    fn layer_tail(&self, layer: LayerId) -> Result<Tail, NodeError> {
-        self.call(None, &[], None, |state| {
-            Ok(tail_of(state.layers.get(&layer)))
-        })
-    }
-
-    fn checkpoints(&self, layer: LayerId) -> Result<Vec<CheckpointMark>, NodeError> {
-        self.call(None, &[], None, |state| {
-            Ok(state.layers.get(&layer).map_or_else(Vec::new, |layer| {
-                layer
-                    .frames
-                    .iter()
-                    .filter_map(|f| {
-                        f.checkpoint.map(|state| CheckpointMark {
-                            position: f.position,
-                            state,
-                        })
-                    })
-                    .collect()
-            }))
-        })
-    }
-
     fn publish(
         &self,
         device: DeviceId,
@@ -886,13 +734,5 @@ impl Node for MockNode {
 
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
         self.call(None, &[], None, |state| state.resolve(action))
-    }
-
-    fn upload_suffix(&self, upload: &SuffixUpload) -> Result<(), NodeError> {
-        self.call(None, &[], None, |state| state.suffix(upload))
-    }
-
-    fn seal_suffix(&self, seal: &Seal) -> Result<SealOutcome, NodeError> {
-        self.call(None, &[], None, |state| state.seal(seal))
     }
 }

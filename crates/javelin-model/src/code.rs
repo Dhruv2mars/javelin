@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 /// The stable error codes and states of the agent interface (vcs.md section 11). A code never
 /// changes meaning; new ones are added at the end. Every error a command returns carries one
 /// of these and names the next command.
+///
+/// The first thirteen are the spec's table. The rest are failures the table has no code for
+/// (bad input, a missing Layer, damaged storage, a held lock, an I/O error) and that the
+/// contract still requires a code for; `large_file_held` names the spec's size-cap hold.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -115,14 +119,39 @@ impl fmt::Display for ErrorCode {
 mod tests {
     use super::*;
 
+    /// The wire names, written out: a rename in the enum must fail here, because agents
+    /// match on these strings. The first thirteen are the table in vcs.md section 11.
+    const WIRE_NAMES: [&str; 21] = [
+        "offline",
+        "layer_diverged",
+        "budget_exceeded",
+        "deps_shared",
+        "deps_missing",
+        "secret_suspected",
+        "ambiguous_path_held",
+        "bulk_add_suspected",
+        "sibling_turn_open",
+        "publish_in_flight",
+        "pending_capture",
+        "update_incomplete",
+        "disk_full",
+        "large_file_held",
+        "invalid_input",
+        "not_found",
+        "corrupt",
+        "busy",
+        "conflict",
+        "io_error",
+        "unsupported",
+    ];
+
     #[test]
-    fn every_code_is_unique_snake_case_and_matches_its_json() {
-        let mut seen = std::collections::BTreeSet::new();
-        for code in ErrorCode::ALL {
-            let text = code.as_str();
-            assert!(seen.insert(text), "{text} repeats");
-            assert!(text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
-            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{text}\""));
+    fn every_code_keeps_its_wire_name_in_text_and_in_json() {
+        for (code, name) in ErrorCode::ALL.into_iter().zip(WIRE_NAMES) {
+            assert_eq!(code.as_str(), name);
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{name}\""));
+            let parsed: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(parsed, code);
         }
     }
 }

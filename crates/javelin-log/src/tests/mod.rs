@@ -1,6 +1,7 @@
 //! Tests on the simulated disk: crash points, power loss, torn tails, readers and reclaim.
 
 mod crash;
+mod durable;
 mod reader;
 mod reclaim;
 mod roundtrip;
@@ -115,6 +116,28 @@ pub(crate) fn same(a: &Record, b: &Record) -> bool {
                             .map(|c| c.id))))
         }
         _ => a == b,
+    }
+}
+
+/// Asserts the Layer can be rebuilt offline from this log: every path's current content is
+/// here, unless it was saved as held elsewhere.
+pub(crate) fn rebuildable(log: &mut Log) {
+    let state = log.state().unwrap();
+    for (path, state) in &state.paths {
+        if let crate::PathState::Saved { saved_at, .. } = state {
+            let record = log.record(*saved_at).unwrap();
+            if matches!(record.save().map(|save| &save.body), Some(Body::Elsewhere)) {
+                continue;
+            }
+            assert!(
+                matches!(
+                    log.read_content(*saved_at),
+                    Ok(crate::ContentRead::Bytes(_))
+                ),
+                "{path} at {saved_at}: {:?}",
+                log.read_content(*saved_at)
+            );
+        }
     }
 }
 

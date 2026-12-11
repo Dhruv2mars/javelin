@@ -35,24 +35,20 @@ impl LogReader {
     /// Looks again: new records, new segments, a writer's repairs.
     pub fn refresh(&mut self) -> Result<()> {
         let (mut fresh, _) = Store::load(self.store.disk.clone(), &self.store.dir.clone(), false)?;
-        // Keep the handles to sealed segments already read. A reclaim may have replaced the
-        // file since; the old handle still reads the same records at the offsets its footer
-        // names.
-        for seg in &mut fresh.segs {
-            if !matches!(seg.state, SegState::Sealed(_)) {
-                continue;
-            }
-            if let Some(old) = self
-                .store
-                .segs
-                .iter_mut()
-                .find(|old| old.first == seg.first)
+        // Keep the handles to sealed segments already read, for a leading run only: a reclaim
+        // may have replaced files since, and an old handle still reads the same records at the
+        // offsets its footer names. Old handles below fresh ones keep the order a consistent
+        // view needs (see `Store::load`); a fresh one below an old one would not.
+        for (seg, old) in fresh.segs.iter_mut().zip(self.store.segs.iter_mut()) {
+            let keep = matches!(seg.state, SegState::Sealed(_))
+                && (old.first, old.part) == (seg.first, seg.part)
                 && matches!(old.state, SegState::Sealed(Some(_)))
-                && old.file.is_some()
-            {
-                seg.file = old.file.take();
-                seg.state = std::mem::replace(&mut old.state, SegState::Sealed(None));
+                && old.file.is_some();
+            if !keep {
+                break;
             }
+            seg.file = old.file.take();
+            seg.state = std::mem::replace(&mut old.state, SegState::Sealed(None));
         }
         self.store = fresh;
         Ok(())
