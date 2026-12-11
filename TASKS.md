@@ -81,7 +81,17 @@ Wave 2 (after wave 1 is integrated at the stack tip):
 - [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6;
   `feat/vcs-recovery` off `feat/vcs-runtime`; in progress).
 - [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7;
-  `feat/vcs-agent` off `feat/vcs-runtime`; in progress).
+  `feat/vcs-agent`, trail 158 on trail 156, crate `javelin-agent`, HEAD `be551837`). Built: one
+  output contract (one JSON object on stdout, exit 0 or 1), the Layer, checkpoint, hold, hook,
+  trash, sync (mock node), status and doctor (25 checks) commands, hooks install for Claude
+  Code, Codex, Cursor and Gemini CLI plus the retry job's files; `docs/architecture/agent-cli.md`
+  records what section 11 leaves open. Checked: fmt, workspace clippy, 211 tests (cli, agent,
+  layer, model), clippy for the Linux and Windows targets, cargo deny, the packager test. The
+  lead's check found three hooks-install bugs, fixed with a test (`be551837`): a settings file
+  behind a link was replaced by a plain file, a 0600 file came back 0644, uninstall left an
+  empty `hooks` object. Not built: `publish`, `layer update`, `stack`, `layer close` answer
+  `not_built` (area 6 and later); 9 of 22 error codes are reached by no command yet; commands
+  never start the sender. Sol review pending.
 - [x] Linux verification on the Instabox VM (2026-12-11; Debian 13, kernel 6.18, 4 vCPU, 8 GB;
   loop-backed XFS with reflink and ext4; stack tip `34e7532` plus `37de16a`). Tests: 371 pass on
   each filesystem (os 12, model 35, log 48, sender 64, machine 123 with the kill tests, capture
@@ -196,6 +206,12 @@ Follow-ups found on the way:
 - Sol reviews: the Codex quota ran out on 2026-12-11 (back 2026-12-15 12:54). Done: model
   (3 rounds), foundation (2), sender (2), log (1), trash (1). Not yet run: log round 2, trash
   round 2, sender round 3, and round 1 for capture, journal, layers, runtime and the gate runner.
+- `javelin core hooks install` rewrites a tool's JSON file with sorted keys: the meaning is
+  kept, the user's key order and formatting are not. Keeping order needs serde_json's
+  `preserve_order`, which changes map order for every crate in the build: check nothing hashes
+  or pins JSON key order first.
+- The runtime opens the trash on `<root>/trash`, so the trash's own `items` and `records`
+  folders count as unrecorded entries; `javelin core` filters them in its reports only.
 - `javelin-layer` `tests::kills::a_hibernation_killed_at_any_step_loses_nothing` failed once
   (2026-12-11, 1 of 33 runs, while four agents were building; the message was not captured). 12
   quiet runs and 20 runs under four parallel copies then passed. Unexplained; capture the
@@ -481,7 +497,7 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-11 | javelin-capture kill test for the pending file (during development) | change detector | its marker parser expected `@@ready` on a line of its own; libtest prints the test name on the same line |
 | 2026-12-11 | javelin-capture lock test (during development) | change detector | it modelled a killed drainer that still held its lock, which a dead process cannot do |
 | 2026-12-11 | javelin-machine hibernate, narrow, trash and Update tests on Linux (20 in CI Linux Test 0, 28 on the VM) | caught regression | a process the kernel refuses to let its own user inspect (another user's, non-dumpable, or more capable) counted as unknown and so busy, and every Linux login runs some, so nothing was ever idle; fixed by the one `uninspected` rule (other users', then `37de16a`) |
-| 2026-12-11 | javelin-machine trash, hibernation and scope scenarios on Windows (37 tests, CI) | neither: a test-scope bug | the scenarios ran where the feature refuses by design ("this platform lacks root-anchored moves"); they now run on Unix only and one Windows test checks the refusal (`a2b2c9f`) |
+| 2026-12-11 | javelin-machine trash, hibernation and scope scenarios on Windows (37 tests, CI) | neither: a test-scope bug | the scenarios ran where the feature refuses by design ("this platform lacks root-anchored moves"); they now run on Unix only and one Windows test checks the refusal (`a2b2c9f`); CI is green on that commit on all three systems |
 | 2026-12-11 | javelin-machine recount-after-restart test on Windows (CI) | caught regression (open) | Windows reads no boot ID, so the budget is never recounted after a restart there; the test now runs where the boot ID is read and the gap is a listed follow-up, not fixed |
 | 2026-12-11 | javelin-capture `a_file_rewritten_during_its_save_is_never_saved_torn` on Windows (CI) | caught regression (open) | without clones the read-between-two-stats fallback accepts a torn read when the timestamps do not move; being fixed on trail 152 |
 | 2026-12-11 | javelin-capture FSEvents tests under machine load (local) | caught regression (open) | one write missed by a Clean read, and "cursor table busy" errors; being fixed on trail 154 |
