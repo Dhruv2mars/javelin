@@ -55,10 +55,12 @@ pub enum ErrorCode {
     Io,
     /// This volume or platform can't do what was asked (for example a full Layer without clones).
     Unsupported,
+    /// The command is in the spec but its engine is not built yet (Publish, Update, the node).
+    NotBuilt,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Offline,
         Self::LayerDiverged,
         Self::BudgetExceeded,
@@ -80,6 +82,7 @@ impl ErrorCode {
         Self::Conflict,
         Self::Io,
         Self::Unsupported,
+        Self::NotBuilt,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -105,6 +108,7 @@ impl ErrorCode {
             Self::Conflict => "conflict",
             Self::Io => "io_error",
             Self::Unsupported => "unsupported",
+            Self::NotBuilt => "not_built",
         }
     }
 }
@@ -121,7 +125,7 @@ mod tests {
 
     /// The wire names, written out: a rename in the enum must fail here, because agents
     /// match on these strings. The first thirteen are the table in vcs.md section 11.
-    const WIRE_NAMES: [&str; 21] = [
+    const WIRE_NAMES: [&str; 22] = [
         "offline",
         "layer_diverged",
         "budget_exceeded",
@@ -143,6 +147,7 @@ mod tests {
         "conflict",
         "io_error",
         "unsupported",
+        "not_built",
     ];
 
     #[test]

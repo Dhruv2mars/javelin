@@ -1225,6 +1225,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "javelin-agent"
+version = "0.1.0"
+dependencies = [
+ "javelin-capture",
+ "javelin-layer",
+ "javelin-log",
+ "javelin-machine",
+ "javelin-model",
+ "javelin-os",
+ "javelin-sender",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "javelin-capture"
 version = "0.1.0"
 dependencies = [
@@ -1243,13 +1259,18 @@ name = "javelin-cli"
 version = "0.1.0"
 dependencies = [
  "javelin",
+ "javelin-agent",
  "javelin-collaboration",
  "javelin-control",
  "javelin-identity",
+ "javelin-layer",
+ "javelin-machine",
  "javelin-merge",
+ "javelin-model",
  "javelin-node",
  "javelin-node-worker",
  "javelin-protocol",
+ "javelin-sender",
  "javelin-stack",
  "rusqlite",
  "serde_json",
