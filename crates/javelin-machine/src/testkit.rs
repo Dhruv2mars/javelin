@@ -16,7 +16,8 @@ use std::{
 use javelin_model::{LayerId, Mode, RepoPath};
 
 use crate::{
-    hibernate::{self, LayerPaths, Reconciler, Scan},
+    LayerPaths,
+    hibernate::{self, Reconciler, Scan},
     procs::Uninspectable,
     trash::{DrainOptions, Expected, NoLoad, Trash},
 };
@@ -36,6 +37,7 @@ impl Layout {
         }
         let paths = LayerPaths {
             layer: LayerId::parse(LAYER).unwrap(),
+            dir: root.join("layers"),
             folder: root.join("layers/L"),
             aside: root.join("layers/L.aside"),
             stash: root.join("stash/L"),

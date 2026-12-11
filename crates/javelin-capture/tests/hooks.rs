@@ -35,10 +35,15 @@ fn child_entry() {
         "append" => {
             let id = var("ID");
             let count: usize = var("COUNT").parse().unwrap();
+            let dirs = LayerDirs {
+                folder: PathBuf::from(var("FOLDER")),
+                stash: control.join("unused"),
+                control,
+            };
             let mut out = std::io::stdout();
             for n in 0..count {
                 let path = RepoPath::parse(&format!("c{id}/{n}")).unwrap();
-                assert!(append_pending(&control, &[path], Duration::from_secs(10)).unwrap());
+                assert!(append_pending(&dirs, &[path], Duration::from_secs(10)).unwrap());
                 writeln!(out, "@@{n}").unwrap();
                 out.flush().unwrap();
             }
@@ -64,7 +69,12 @@ fn child_entry() {
 struct BlockingSink;
 
 impl SaveSink for BlockingSink {
-    fn append(&mut self, _path: &RepoPath, _change: Change<'_>) -> std::io::Result<Position> {
+    fn append(
+        &mut self,
+        _lock: &SaveLock,
+        _path: &RepoPath,
+        _change: Change<'_>,
+    ) -> std::io::Result<Position> {
         println!("@@ready");
         std::io::stdout().flush()?;
         let mut line = String::new();
@@ -73,10 +83,10 @@ impl SaveSink for BlockingSink {
             std::io::stdin().read_line(&mut line)?;
         }
     }
-    fn checkpoint(&mut self) -> std::io::Result<Position> {
+    fn checkpoint(&mut self, _lock: &SaveLock) -> std::io::Result<Position> {
         unreachable!()
     }
-    fn tail(&self) -> Position {
+    fn tail(&self, _lock: &SaveLock) -> Position {
         Position::ZERO
     }
 }
@@ -257,6 +267,7 @@ fn many_processes_appending_to_the_pending_file_lose_no_path_across_a_kill() {
     let fx = Fixture::new(&[]);
     std::fs::create_dir_all(&fx.dirs.control).unwrap();
     let control = fx.dirs.control.display().to_string();
+    let folder = fx.dirs.folder.display().to_string();
     let count = 150;
     let mut writers: Vec<_> = (0..4)
         .map(|id| {
@@ -264,6 +275,7 @@ fn many_processes_appending_to_the_pending_file_lose_no_path_across_a_kill() {
                 "append",
                 &[
                     ("CONTROL", control.clone()),
+                    ("FOLDER", folder.clone()),
                     ("ID", id.to_string()),
                     ("COUNT", count.to_string()),
                 ],
@@ -275,6 +287,7 @@ fn many_processes_appending_to_the_pending_file_lose_no_path_across_a_kill() {
         "append",
         &[
             ("CONTROL", control.clone()),
+            ("FOLDER", folder.clone()),
             ("ID", "k".into()),
             ("COUNT", "1000000".into()),
         ],
@@ -292,7 +305,7 @@ fn many_processes_appending_to_the_pending_file_lose_no_path_across_a_kill() {
         assert!(writer.wait().unwrap().success());
     }
     let lock = SaveLock::acquire(&fx.dirs.control).unwrap();
-    let drained = lock.take_pending().unwrap();
+    let drained = lock.take_pending(&fx.dirs).unwrap();
     let got: std::collections::BTreeSet<String> =
         drained.paths.iter().map(|p| p.to_string()).collect();
     for id in 0..4 {
@@ -379,13 +392,18 @@ fn a_killed_pending_checkpoint_is_finished_by_the_next_invocation() {
 fn a_checkpoint_completes_only_after_the_logs_flush() {
     struct FailingFlush(MemorySink);
     impl SaveSink for FailingFlush {
-        fn append(&mut self, path: &RepoPath, change: Change<'_>) -> std::io::Result<Position> {
-            self.0.append(path, change)
+        fn append(
+            &mut self,
+            lock: &SaveLock,
+            path: &RepoPath,
+            change: Change<'_>,
+        ) -> std::io::Result<Position> {
+            self.0.append(lock, path, change)
         }
-        fn checkpoint(&mut self) -> std::io::Result<Position> {
+        fn checkpoint(&mut self, _lock: &SaveLock) -> std::io::Result<Position> {
             Err(std::io::Error::other("flush failed"))
         }
-        fn tail(&self) -> Position {
+        fn tail(&self, _lock: &SaveLock) -> Position {
             self.0.tail()
         }
     }

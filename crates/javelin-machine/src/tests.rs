@@ -161,31 +161,23 @@ fn files_of(changes: &[Change]) -> BTreeMap<String, ContentId> {
 
 /// The scope tests use where the volume can't clone: two folders and a file.
 fn scope() -> Scope {
-    Scope::Sparse {
-        prefixes: vec![
-            RepoPath::parse("pkg1").unwrap(),
-            RepoPath::parse("pkg3/src").unwrap(),
-            RepoPath::parse("README.md").unwrap(),
-        ],
-    }
+    Scope::sparse([
+        RepoPath::parse("pkg1").unwrap(),
+        RepoPath::parse("pkg3/src").unwrap(),
+        RepoPath::parse("README.md").unwrap(),
+    ])
 }
 
 /// Full where the volume clones, the sparse scope elsewhere.
 fn default_scope(machine: &Machine) -> Scope {
     match machine.volume().tier() {
-        Tier::Clone => Scope::Full,
+        Tier::Clone => Scope::full(),
         Tier::SparseOnly => scope(),
     }
 }
 
 fn in_scope(path: &str, scope: &Scope) -> bool {
-    match scope {
-        Scope::Full => true,
-        Scope::Sparse { prefixes } => {
-            let path = RepoPath::parse(path).unwrap();
-            prefixes.iter().any(|p| p.contains(&path))
-        }
-    }
+    scope.in_scope(&RepoPath::parse(path).unwrap())
 }
 
 /// Every file of `dir`, as repo paths to content IDs.
@@ -253,9 +245,11 @@ fn create_returns_its_id_with_the_record_durable_before_materializing() {
     );
     assert!(budget.reservations.is_empty());
     let index = f.repo.bases().index(1).unwrap();
-    let want = match &scope {
-        Scope::Full => index.entries(),
-        Scope::Sparse { prefixes } => index.scope_entries(prefixes).unwrap(),
+    let want = match scope.prefixes() {
+        None => index.entries(),
+        Some(prefixes) => index
+            .scope_entries(&prefixes.iter().cloned().collect::<Vec<_>>())
+            .unwrap(),
     };
     assert_eq!(record.entries, want);
 
@@ -628,6 +622,23 @@ fn a_base_swap_is_atomic_for_concurrent_creates() {
 }
 
 #[test]
+fn recovery_leaves_another_process_intent_that_is_still_being_written() {
+    let f = fixture();
+    let mut drain = Drain::new(&f.machine);
+    let layout = f.machine.layout().repo(&RepoName::parse("app").unwrap());
+    // A concurrent create between opening its intent's temporary file and writing it.
+    let id = LayerId::generate().unwrap();
+    let mut temp = layout.create_intent(&id).into_os_string();
+    temp.push(".tmp.4242.0");
+    fs::write(&temp, b"").unwrap();
+    f.repo.recover(&mut drain).unwrap();
+    assert!(
+        Path::new(&temp).exists(),
+        "another writer's file was touched"
+    );
+}
+
+#[test]
 fn a_base_build_killed_midway_is_undone_and_a_finished_one_is_kept() {
     let f = fixture();
     let mut drain = Drain::new(&f.machine);
@@ -800,6 +811,23 @@ fn trash_held_entries_are_waited_for_before_hibernating() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_built_base_is_in_place_with_a_read_only_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let bases = f.machine.layout().repo(&RepoName::parse("app").unwrap());
+    let copy = bases.base_copy(1);
+    assert!(!bases.base_building(1).exists());
+    assert_eq!(
+        fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert!(fs::write(copy.join("stray"), b"x").is_err());
+}
+
+// The recount is keyed by the boot ID, which is read on macOS and Linux only.
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 #[test]
 fn after_a_restart_layer_and_spare_charges_are_recounted_from_records_and_folders() {
     let f = fixture();
@@ -940,7 +968,7 @@ fn child_entry() {
                 }
             };
             let scope = if var("SCOPE") == "full" {
-                Scope::Full
+                Scope::full()
             } else {
                 scope()
             };
@@ -1033,11 +1061,7 @@ fn assert_whole(f: &Fixture, scope: &Scope, step: &str) -> usize {
         );
         let paths = f.repo.layout().layer(&record.id);
         assert!(!paths.work_partial().exists(), "{step}");
-        assert_eq!(
-            tree_of(&paths.work_dir()),
-            expected(&f.files, scope),
-            "{step}"
-        );
+        assert_eq!(tree_of(&paths.folder), expected(&f.files, scope), "{step}");
     }
     layers.len()
 }
@@ -1068,7 +1092,7 @@ fn a_create_killed_at_any_step_is_finished_or_removed_by_the_next_command() {
         Tier::SparseOnly => "sparse",
     };
     let scope = if scope_name == "full" {
-        Scope::Full
+        Scope::full()
     } else {
         scope()
     };

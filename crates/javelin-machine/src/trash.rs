@@ -711,5 +711,33 @@ impl Trash {
     }
 }
 
-#[cfg(test)]
+/// The budget's view of the trash ([`crate::hooks::Trash`]): a folder (or a file) the
+/// machine crate drops (a half-made Layer, a spare clone, an old base) becomes one item,
+/// deleted unchecked. A charge it names goes on the record, so whoever credits the drain knows
+/// which charge the item's entries stay under until they are unlinked.
+impl crate::hooks::Trash for Trash {
+    fn trash(&mut self, path: &Path, charge: Option<&str>) -> crate::Result<()> {
+        let entries = match fs::symlink_metadata(path)? {
+            meta if meta.is_dir() => count_entries(path)? + 1,
+            _ => 1,
+        };
+        let kind = match charge {
+            Some(key) if key.starts_with("trash/spare/") => ItemKind::SpareClone,
+            _ => ItemKind::BuildTree,
+        };
+        self.trash_folder(FolderItem {
+            id: None,
+            kind,
+            layer: None,
+            entries,
+            source: path.to_path_buf(),
+            key: charge.map(str::to_owned),
+            check: None,
+        })?;
+        Ok(())
+    }
+}
+
+// The scenarios need the anchored operations; [`crate::at`] tests the refusal elsewhere.
+#[cfg(all(test, unix))]
 mod tests;

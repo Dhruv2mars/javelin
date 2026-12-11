@@ -27,7 +27,8 @@ mod probe {
     };
 
     use javelin_machine::{
-        hibernate::{self, LayerPaths, Outcome, Reconciler, Rules, Scan},
+        LayerPaths,
+        hibernate::{self, Outcome, Reconciler, Rules, Scan},
         procs::{Snapshot, Uninspectable},
         trash::{DrainOptions, Expected, NoLoad, Trash},
     };
@@ -143,6 +144,7 @@ mod probe {
         }
         LayerPaths {
             layer: LayerId::generate().unwrap(),
+            dir: root.join("layers"),
             folder: root.join("layers").join(name),
             aside: root.join("layers").join(format!("{name}.aside")),
             stash: root.join("stash").join(name),

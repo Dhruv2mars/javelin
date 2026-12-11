@@ -460,6 +460,20 @@ impl Budget {
         })
     }
 
+    /// Credits `entries` unlinked from the charge under `key` (the trash drainer, as it
+    /// goes); the charge goes once nothing of it is left. A missing charge is left missing.
+    pub fn credit(&self, key: &str, entries: u64) -> Result<()> {
+        self.update(|record| {
+            if let Some(charge) = record.charges.get_mut(key) {
+                charge.entries = charge.entries.saturating_sub(entries);
+                if charge.entries == 0 {
+                    record.charges.remove(key);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Releases a charge (the trash drainer, once an item is unlinked).
     pub fn uncharge(&self, key: &str) -> Result<Option<Charge>> {
         self.update(|record| Ok(record.charges.remove(key)))

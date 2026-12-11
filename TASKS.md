@@ -61,12 +61,17 @@ is ticked when the area is built, verified here and through its Sol review.
   at a real login.
 
 Wave 2 (after wave 1 is integrated at the stack tip):
-- [ ] The Layer runtime: one crate binding the pieces. Saves and checkpoints go to the real
-  log (a `SaveSink` over `javelin-log`), the sender reads the real logs (`LayerLogs`), hibernate
-  and reopen run over the real scan and rebuild from base plus log, the budget's `Trash` and
-  `Pressure` hooks call the trash and hibernate modules. One `LayerPaths`, one `Scope`, one
-  pending-file format (today the machine crate has two of each of the first two, and capture and
-  journal each define the third).
+- [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
+  the real scan (`feat/vcs-runtime`, crate `javelin-layer`). Built: 15 tests (end to end, rebuild
+  equals the folder, SIGKILL at every step of save, checkpoint, hibernate, reopen, widen and
+  narrow, hibernate and reopen with ignored and local files and a stub write, 100 Layers from
+  100 processes under a tight budget and one sender); probe `tools/vcs-probes/runtime.sh`. At
+  100k files: hook p95 20.6 ms, status p95 0.2 ms, save-to-node p95 2.0 s, reopen p95 1.5 s.
+  Misses: hibernate p95 10.9 s (2.5 s when the folder's stats are indexed; target 2 s) and any
+  scan right after a clone or rebuild takes 8 s, because capture clones each file to hash it
+  (~80 us a file on APFS) and a fresh clone's stats are not trusted for 2 s. Not built: publish,
+  unclean-start recovery, the command line, the detached checkpoint finisher, evict and
+  warm-folder pressure steps.
 - [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6).
 - [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7).
 - [ ] Linux verification on the Instabox VM (XFS reflink, fanotify, systemd path unit, kill tests).
@@ -394,6 +399,7 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-06 | Gate 2 `process/no-javelin-process-between-commands` (Windows reference) | change detector | counted any bun.exe; the reference model now runs under its own image name |
 | 2026-12-06 | packaging smoke (main) | caught regression | the packager did not copy `crates/javelin-node-cloudflare`, a new workspace member |
 | 2026-12-10 | Native packages (packager tests, reproducible build; all OSes, feat/vcs-core) | caught regression | the packager's source list lacked the six new local-core crates, so the copied tree named workspace members it did not hold; `source_files` and both test copies now list them |
+| 2026-12-11 | javelin-layer `a_hundred_layers_from_a_hundred_processes_each_save_into_their_own_log` (feat/vcs-runtime) | caught regression | machine recovery read another process's create intent while `write_atomic` was still writing its temporary sibling, and failed with Corrupt; recovery now reads only finished `.json` intents |
 | 2026-12-10 | Checks: cargo deny (feat/vcs-core) | caught regression | three new advisories on serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) and yanked serde 1.0.229, published after main's last run; Cargo.lock moves to serde_json 1.0.157 and serde 1.0.230 |
 | 2026-12-11 | javelin-sender offline-exit test (failed once for the reviewer: exit at 32.5 s, not 32.0 s) | caught regression | the sender could start an offline retry at its idle deadline, depending on backoff jitter, and then stay up for it; it now counts its reasons to stay before it dispatches |
 | 2026-12-11 | javelin-capture kill test for the pending file (during development) | change detector | its marker parser expected `@@ready` on a line of its own; libtest prints the test name on the same line |

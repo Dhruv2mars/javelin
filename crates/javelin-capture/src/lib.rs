@@ -10,7 +10,8 @@
 //! [`SaveSink`] (its save log):
 //! - [`hook::on_paths`], [`hook::on_command`]: the per-tool-call hooks.
 //! - [`checkpoint::checkpoint`], [`checkpoint::finish_pending`]: turn ends and session ends.
-//! - [`scan_layer`]: the stat scan before Publish, Stack and Update.
+//! - [`scan_layer`]: the stat scan before Publish, Stack and Update; [`scan_held`] runs it
+//!   under a save lock the caller holds.
 //! - [`release`], [`holds`]: holds for status and `javelin release`.
 
 pub mod base;
@@ -39,7 +40,7 @@ pub mod fsevents;
 use std::path::{Path, PathBuf};
 
 pub use base::{BaseEntry, BaseIndex, MemoryBase};
-pub use checkpoint::{Checkpoint, checkpoint, detach, finish_pending, needs_finisher};
+pub use checkpoint::{Checkpoint, checkpoint, detach, finish_pending, needs_finisher, scan_held};
 pub use hold::Hold;
 pub use ignore::{Action, IgnoreRules, Origin, Verdict};
 pub use index::LayerIndex;

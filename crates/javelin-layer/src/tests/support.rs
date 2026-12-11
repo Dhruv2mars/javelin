@@ -1,0 +1,211 @@
+//! The fixture every runtime test uses: a machine in a temporary folder, one repo with a base,
+//! the real sender parts wired to the mock node, and a child-process runner for kill tests.
+#![allow(dead_code)]
+
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    sync::Arc,
+};
+
+use javelin_machine::{
+    Change, CreateOptions, Machine, MemoryContent, RepoName, Scope, trash::Trash as TrashQueue,
+};
+use javelin_model::{DeviceId, LayerId, Mode, RepoPath};
+use javelin_sender::{
+    Interactive, ManualClock, OneNode, Parts, Settings as SenderSettings, mock::MockNode,
+    sync_interactive,
+};
+
+use crate::{MachineLogs, Runtime, sender_paths};
+
+pub fn p(path: &str) -> RepoPath {
+    RepoPath::parse(path).unwrap()
+}
+
+/// One file of a base: path, bytes, mode.
+pub type BaseFile = (&'static str, Vec<u8>, Mode);
+
+pub fn text(path: &'static str, body: &str) -> BaseFile {
+    (path, body.as_bytes().to_vec(), Mode::File)
+}
+
+pub struct Fixture {
+    pub dir: tempfile::TempDir,
+    pub root: PathBuf,
+    pub machine: Machine,
+    pub runtime: Runtime,
+    pub node: Arc<MockNode>,
+}
+
+pub fn repo_name() -> RepoName {
+    RepoName::parse("repo").unwrap()
+}
+
+impl Fixture {
+    /// A machine whose repo has base version 1 holding `files`.
+    pub fn new(files: &[BaseFile]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("javelin");
+        let machine = Machine::init(&root).unwrap();
+        let runtime = Runtime::new(&machine, &repo_name()).unwrap();
+        let mut content = MemoryContent::default();
+        let changes: Vec<Change> = files
+            .iter()
+            .map(|(path, bytes, mode)| Change::Put {
+                path: p(path),
+                content: content.put(bytes.clone()),
+                mode: *mode,
+            })
+            .collect();
+        let mut trash = runtime.trash().clone();
+        runtime
+            .repo()
+            .bases()
+            .build(1, &changes, &content, &mut trash)
+            .unwrap();
+        Self {
+            dir,
+            root,
+            machine,
+            runtime,
+            node: Arc::new(MockNode::in_memory()),
+        }
+    }
+
+    /// A fresh runtime over the same machine, as a later process would open it.
+    pub fn reopened(&self) -> Runtime {
+        Runtime::new(&Machine::open(&self.root).unwrap(), &repo_name()).unwrap()
+    }
+
+    pub fn layer(&self, scope: Scope) -> LayerId {
+        let created = self
+            .runtime
+            .create(CreateOptions {
+                scope,
+                ..CreateOptions::default()
+            })
+            .unwrap();
+        self.runtime.materialize(&created.id).unwrap();
+        created.id
+    }
+
+    pub fn folder(&self, id: &LayerId) -> PathBuf {
+        self.runtime.paths(id).folder
+    }
+
+    pub fn write(&self, id: &LayerId, path: &str, bytes: &[u8]) -> PathBuf {
+        let at = self.folder(id).join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        // A file the clone shares with the base is replaced, never written through.
+        let _ = fs::remove_file(&at);
+        fs::write(&at, bytes).unwrap();
+        at
+    }
+
+    pub fn parts(&self) -> Parts {
+        Parts {
+            paths: sender_paths(self.machine.layout()),
+            logs: Arc::new(MachineLogs::new(self.machine.layout().clone())),
+            nodes: Arc::new(OneNode::new("repo", self.node.clone())),
+            device: DeviceId::from_bytes([7; 16]),
+            clock: Arc::new(ManualClock::new()),
+        }
+    }
+
+    /// `javelin sync`: everything queued now goes to the node.
+    pub fn sync(&self) -> Interactive {
+        sync_interactive(&self.parts(), &SenderSettings::default()).unwrap()
+    }
+
+    pub fn trash(&self) -> &TrashQueue {
+        self.runtime.trash()
+    }
+}
+
+/// What a folder holds at every tracked path, ignoring Javelin's own control folder: the
+/// bytes of each file (a link's target) and its mode.
+pub fn snapshot(folder: &Path) -> BTreeMap<String, (Vec<u8>, Mode)> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if prefix.is_empty()
+                && (name == ".javelin" || name == javelin_machine::hibernate::MARKER)
+            {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(entry.path()).unwrap();
+                out.insert(
+                    rel,
+                    (target.into_os_string().into_encoded_bytes(), Mode::Symlink),
+                );
+            } else if meta.is_dir() {
+                pending.push((entry.path(), rel));
+            } else {
+                let mode = if executable(&meta) {
+                    Mode::Executable
+                } else {
+                    Mode::File
+                };
+                out.insert(rel, (fs::read(entry.path()).unwrap(), mode));
+            }
+        }
+    }
+    out
+}
+
+fn executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Bytes no compressor or chunk boundary lines up by accident.
+pub fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
+pub const ROLE: &str = "JAVELIN_LAYER_TEST_ROLE";
+
+/// Runs one test of this binary as a child process with `env` set, and waits for it.
+pub fn run_child(test: &str, env: &[(&str, String)]) -> ExitStatus {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args([test, "--exact", "--nocapture", "--test-threads=1"]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.status().unwrap()
+}
+
+#[cfg(unix)]
+pub fn killed(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(libc::SIGKILL)
+}

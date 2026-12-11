@@ -1,20 +1,10 @@
 use std::{fs, io, path::Path};
 
-use javelin_model::{LayerId, RepoPath};
+use javelin_model::LayerId;
 use javelin_os::ProcessRef;
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
-
-/// What a Layer materializes.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum Scope {
-    /// Every path of the base: a clone of the whole base copy.
-    Full,
-    /// Only these path prefixes. Reconcile infers deletions only inside them.
-    Sparse { prefixes: Vec<RepoPath> },
-}
+use crate::{Error, Result, scope::Scope};
 
 /// Where a Layer is in its life.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,6 +67,7 @@ pub struct LayerRecord {
     pub id: LayerId,
     /// The base version the Layer's folder was cloned from (and its log starts at).
     pub base: u64,
+    /// What the Layer materializes: every path of the base, or only some prefixes.
     pub scope: Scope,
     /// The dependency key the Layer links, if any (section 5).
     pub dependency_key: Option<String>,
@@ -206,6 +197,8 @@ impl CreateIntent {
 
 #[cfg(test)]
 mod tests {
+    use javelin_model::RepoPath;
+
     use super::*;
 
     #[test]
@@ -217,9 +210,7 @@ mod tests {
             format: LayerRecord::FORMAT,
             id: LayerId::generate().unwrap(),
             base: 4,
-            scope: Scope::Sparse {
-                prefixes: vec![RepoPath::parse("src").unwrap()],
-            },
+            scope: Scope::sparse([RepoPath::parse("src").unwrap()]),
             dependency_key: Some("k".into()),
             state: LayerState::Materializing,
             entries: 12,

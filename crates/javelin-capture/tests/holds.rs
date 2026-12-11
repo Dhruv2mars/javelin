@@ -6,7 +6,7 @@ mod support;
 
 use std::fs;
 
-use javelin_capture::{Allowlist, Hold, SaveSink, holds, release, scan::SavedChange};
+use javelin_capture::{Allowlist, Hold, holds, release, scan::SavedChange};
 use javelin_model::{ContentId, ErrorCode, Mode};
 use support::*;
 

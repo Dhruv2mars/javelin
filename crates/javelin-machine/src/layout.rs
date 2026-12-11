@@ -304,9 +304,7 @@ impl RepoLayout {
     }
 
     pub fn layer(&self, id: &LayerId) -> LayerPaths {
-        LayerPaths {
-            dir: self.layers_dir().join(id.to_string()),
-        }
+        LayerPaths::new(*id, self.layers_dir().join(id.to_string()))
     }
 
     pub fn create(&self) -> io::Result<()> {
@@ -323,14 +321,45 @@ impl RepoLayout {
     }
 }
 
-/// One Layer's files. The working folder sits beside the Layer's own records, never inside
-/// them, so tools walking the working folder never see Javelin's files.
+/// One Layer's files, named in one place. The working folder sits beside the Layer's own
+/// records, never inside them, so tools walking the working folder never see Javelin's files.
+///
+/// The fields are the paths every operation on the Layer's folder takes (hibernation, reopen,
+/// the trash's byte check); [`LayerPaths::new`] puts them in the machine layout. Tests may
+/// build one by hand with other folders, all inside one machine root.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LayerPaths {
-    dir: PathBuf,
+    pub layer: LayerId,
+    /// The Layer's own folder: its record, log, control folder, stash and working folder.
+    pub dir: PathBuf,
+    /// The folder agents work in.
+    pub folder: PathBuf,
+    /// Beside the folder, on its volume, and absent between operations: hibernation parks the
+    /// real folder here while it works, and reopen builds the new folder here.
+    pub aside: PathBuf,
+    /// Local-only: never uploaded.
+    pub stash: PathBuf,
+    /// The save lock every writer of the Layer takes.
+    pub save_lock: PathBuf,
+    /// The intent record of this Layer's hibernate and reopen.
+    pub intent: PathBuf,
 }
 
 impl LayerPaths {
+    /// The Layer's paths in the machine layout, under its folder `dir`.
+    pub fn new(layer: LayerId, dir: PathBuf) -> Self {
+        let control = dir.join("control");
+        Self {
+            layer,
+            folder: dir.join("work"),
+            aside: dir.join("work.aside"),
+            stash: dir.join("stash"),
+            save_lock: control.join("save.lock"),
+            intent: control.join("hibernate.json"),
+            dir,
+        }
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -347,37 +376,34 @@ impl LayerPaths {
 
     /// The Layer's own index: its changed paths plus the stat data of its clone.
     pub fn index(&self) -> PathBuf {
-        self.dir.join("index")
+        self.control_dir().join("index")
     }
 
-    /// Paths a hook couldn't save within its lock budget, drained by the next lock taker.
+    /// What a hook or a journal reader couldn't save in time, drained by the next lock taker.
     pub fn pending(&self) -> PathBuf {
-        self.dir.join("pending")
+        self.control_dir().join("pending")
     }
 
-    pub fn save_lock(&self) -> PathBuf {
-        self.dir.join("save.lock")
-    }
-
-    /// Sentinels and locks of commands working on this Layer.
+    /// The save lock, the index, the pending file, sentinels, marks and intents of commands
+    /// working on this Layer.
     pub fn control_dir(&self) -> PathBuf {
         self.dir.join("control")
+    }
+
+    /// The intent record of this Layer's widen and narrow.
+    pub fn scope_intent(&self) -> PathBuf {
+        self.control_dir().join("scope.json")
+    }
+
+    /// Where a widen builds the content it adds; absent between operations.
+    pub fn scope_staging(&self) -> PathBuf {
+        self.dir.join("staging")
     }
 
     /// Held by whoever is materializing the Layer; a free lock on a materializing Layer means
     /// its materializer died.
     pub fn materialize_lock(&self) -> PathBuf {
         self.control_dir().join("materialize.lock")
-    }
-
-    /// Local-only: never uploaded.
-    pub fn stash_dir(&self) -> PathBuf {
-        self.dir.join("stash")
-    }
-
-    /// The folder agents work in.
-    pub fn work_dir(&self) -> PathBuf {
-        self.dir.join("work")
     }
 
     /// A clone in progress. It becomes `work` by rename only when complete.
@@ -433,11 +459,15 @@ mod tests {
             layer.log_dir(),
             layer.index(),
             layer.pending(),
-            layer.save_lock(),
+            layer.save_lock.clone(),
             layer.control_dir(),
             layer.materialize_lock(),
-            layer.stash_dir(),
-            layer.work_dir(),
+            layer.scope_intent(),
+            layer.scope_staging(),
+            layer.stash.clone(),
+            layer.folder.clone(),
+            layer.aside.clone(),
+            layer.intent.clone(),
             layer.work_partial(),
         ];
         for kind in crate::LimitKind::ALL {

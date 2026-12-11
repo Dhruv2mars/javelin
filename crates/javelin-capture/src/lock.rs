@@ -1,247 +1,227 @@
-//! The save lock, the pending file and the dirty mark (vcs.md section 7, "Hooks").
+//! The save lock and the dirty mark (vcs.md section 7, "Hooks").
 //!
 //! A per-Layer file lock serializes saves from subagents that share a Layer; it is never held
 //! across network I/O. A hook that can't get it within 5 ms appends its paths to the Layer's
-//! pending file and returns. Every lock taker drains that file when it gets the lock and again
-//! before it lets go.
-//!
-//! The pending file takes appends from many processes at once. Each record is one line,
-//! `<checksum> <escaped path>`, preceded by a newline of its own, so a record torn by a kill
-//! mid-append spoils only itself: the next record still starts on a fresh line. Appenders hold
-//! a shared lock on `pending.lock` for the length of one append; a drainer takes it exclusively
-//! only to rename the file aside, so an append is never lost in a rename. The renamed file is
-//! deleted only after its paths were saved, so a drainer killed in between leaves it for the
-//! next one.
+//! pending file ([`crate::pending`]) and returns. Every lock taker drains that file when it
+//! gets the lock and again before it lets go.
 
 use std::{
-    collections::BTreeSet,
-    fs::{self, File, OpenOptions, TryLockError},
-    io::{self, ErrorKind, Write},
+    any::Any,
+    fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::{Duration, Instant},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use javelin_model::RepoPath;
 use javelin_os::{FileLock, write_atomic};
-use sha2::{Digest, Sha256};
 
-use crate::stat::now_ns;
+use crate::{
+    on_disk,
+    pending::{self, Record, Sentinel},
+    scan::{LayerDirs, repo_paths},
+    stat::now_ns,
+};
+
+pub use crate::pending::PENDING;
 
 pub const SAVE_LOCK: &str = "save.lock";
-pub const PENDING: &str = "pending";
-const PENDING_LOCK: &str = "pending.lock";
-const DRAINING: &str = "pending.drain.";
 pub const DIRTY: &str = "dirty";
 const DIRTY_CLAIMED: &str = "dirty.claimed";
 
 /// How long a hook tries for the save lock before it queues its paths instead.
 pub const HOOK_LOCK_WAIT: Duration = Duration::from_millis(5);
 
+type Attached = Box<dyn Any + Send>;
+
 /// The Layer's save lock, held until dropped. The OS releases it if the holder dies.
-#[derive(Debug)]
 pub struct SaveLock {
-    _lock: FileLock,
+    /// What may exist only while the lock is held: the save log's writer, which the sink opens
+    /// on first use. Declared first, so it is dropped before the lock is let go.
+    attached: Mutex<Option<Attached>>,
+    lock: FileLock,
     control: PathBuf,
     /// Leftovers of a killed drainer were looked for. Only a holder of this lock drains, so
     /// none can appear after the first look.
     swept: AtomicBool,
 }
 
+impl std::fmt::Debug for SaveLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SaveLock")
+            .field("control", &self.control)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SaveLock {
+    fn held(lock: FileLock, control: &Path) -> Self {
+        Self {
+            attached: Mutex::new(None),
+            lock,
+            control: control.to_path_buf(),
+            swept: AtomicBool::new(false),
+        }
+    }
+
     /// Waits for the lock.
     pub fn acquire(control: &Path) -> io::Result<Self> {
         fs::create_dir_all(control)?;
-        Ok(Self {
-            _lock: FileLock::acquire(&control.join(SAVE_LOCK))?,
-            control: control.to_path_buf(),
-            swept: AtomicBool::new(false),
-        })
+        Ok(Self::held(
+            FileLock::acquire(&control.join(SAVE_LOCK))?,
+            control,
+        ))
     }
 
     /// Tries for the lock for at most `wait`.
     pub fn acquire_within(control: &Path, wait: Duration) -> io::Result<Option<Self>> {
         fs::create_dir_all(control)?;
-        Ok(
-            FileLock::acquire_within(&control.join(SAVE_LOCK), wait)?.map(|lock| Self {
-                _lock: lock,
-                control: control.to_path_buf(),
-                swept: AtomicBool::new(false),
-            }),
-        )
+        Ok(FileLock::acquire_within(&control.join(SAVE_LOCK), wait)?
+            .map(|lock| Self::held(lock, control)))
     }
 
     pub fn control(&self) -> &Path {
         &self.control
     }
 
-    /// Takes every path queued in the pending file, plus any a killed drainer left. Call
-    /// [`Drained::done`] once they are saved.
-    pub fn take_pending(&self) -> io::Result<Drained> {
-        let lock = open_pending_lock(&self.control)?;
-        lock.lock()?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let aside = self.control.join(format!(
-            "{DRAINING}{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let renamed = match fs::rename(self.control.join(PENDING), &aside) {
-            Ok(()) => true,
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
+    /// The file lock itself: proof, for other crates' calls that must run under the save
+    /// lock (a queue item made before a save), that it is held.
+    pub fn file_lock(&self) -> &FileLock {
+        &self.lock
+    }
+
+    /// Runs `f` on a value that lives exactly as long as this lock is held, made by `open`
+    /// the first time (or when a value of another type is attached). The save log's writer
+    /// lives here, so its own writer lock is never held past the save lock.
+    pub fn attached<T: Any + Send, R>(
+        &self,
+        open: impl FnOnce() -> io::Result<T>,
+        f: impl FnOnce(&mut T) -> io::Result<R>,
+    ) -> io::Result<R> {
+        let mut slot = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.as_ref().is_some_and(|value| value.is::<T>()) {
+            *slot = None;
+            *slot = Some(Box::new(open()?));
+        }
+        let value = slot
+            .as_mut()
+            .and_then(|value| value.downcast_mut::<T>())
+            .ok_or_else(|| io::Error::other("the attached value has another type"))?;
+        f(value)
+    }
+
+    /// Drops what is attached (after a failed write, so the next use opens it afresh).
+    pub fn detach(&self) {
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Takes everything queued in the pending file, plus whatever a killed drainer left. Call
+    /// [`Drained::done`] once it is saved. A sentinel the Linux watcher routed is put back for
+    /// the checkpoint still waiting on it (its file is still in the control folder).
+    pub fn take_pending(&self, dirs: &LayerDirs) -> io::Result<Drained> {
+        let sweep = !self.swept.swap(true, Ordering::Relaxed);
+        let drained = pending::drain(&self.control.join(PENDING), sweep)?;
+        let mut out = Drained {
+            paths: Vec::new(),
+            rescan: Vec::new(),
+            unbounded: None,
+            inner: None,
         };
-        lock.unlock()?;
-        let mut files = Vec::new();
-        if !self.swept.swap(true, Ordering::Relaxed) {
-            for entry in fs::read_dir(&self.control)? {
-                let entry = entry?;
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(DRAINING))
-                {
-                    files.push(entry.path());
+        let mut paths = Vec::new();
+        let mut rescan = Vec::new();
+        let mut waiting: Vec<Record> = Vec::new();
+        for record in &drained.records {
+            match record {
+                // A hash record says "don't trust the stat"; a reconcile of the path is the
+                // most capture can do with it today (see the crate docs).
+                Record::Path(path) | Record::Hash(path) => paths.push(path.clone()),
+                Record::Rescan(path) => rescan.push(path.clone()),
+                Record::Unbounded(reason) => out.unbounded = Some(reason.clone()),
+                Record::Sentinel(Sentinel { name, .. }) => {
+                    if self.control.join(name).exists() {
+                        waiting.push(record.clone());
+                    }
                 }
             }
         }
-        if renamed && !files.contains(&aside) {
-            files.push(aside);
-        }
-        let mut paths = BTreeSet::new();
-        for file in &files {
-            match fs::read(file) {
-                Ok(bytes) => paths.extend(parse_pending(&bytes)),
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(Drained {
-            paths: paths.into_iter().collect(),
-            files,
-        })
+        pending::append(&self.control.join(PENDING), &waiting)?;
+        let unique = |list: Vec<RepoPath>| {
+            let mut list = list;
+            list.sort();
+            list.dedup();
+            list
+        };
+        out.paths = unique(repo_paths(dirs, &paths));
+        out.rescan = unique(repo_paths(dirs, &rescan));
+        out.inner = Some(drained);
+        Ok(out)
     }
 }
 
-/// Paths taken from the pending file.
+/// The save lock a session works under: its own, or one its caller holds for a longer step.
+pub(crate) enum LockRef<'a> {
+    Owned(SaveLock),
+    Borrowed(&'a SaveLock),
+}
+
+impl std::ops::Deref for LockRef<'_> {
+    type Target = SaveLock;
+
+    fn deref(&self) -> &SaveLock {
+        match self {
+            Self::Owned(lock) => lock,
+            Self::Borrowed(lock) => lock,
+        }
+    }
+}
+
+impl From<SaveLock> for LockRef<'_> {
+    fn from(lock: SaveLock) -> Self {
+        Self::Owned(lock)
+    }
+}
+
+impl<'a> From<&'a SaveLock> for LockRef<'a> {
+    fn from(lock: &'a SaveLock) -> Self {
+        Self::Borrowed(lock)
+    }
+}
+
+/// What was taken from the pending file, as repo paths of the Layer.
 #[derive(Debug)]
 pub struct Drained {
+    /// Paths that changed.
     pub paths: Vec<RepoPath>,
-    files: Vec<PathBuf>,
+    /// Folders whose whole subtree must be reconciled.
+    pub rescan: Vec<RepoPath>,
+    /// Coverage was lost for an unknown area: only a full scan settles it.
+    pub unbounded: Option<String>,
+    inner: Option<pending::Drained>,
 }
 
 impl Drained {
-    /// The paths are saved: forget them.
+    /// Everything taken is saved (or durably marked dirty): forget it.
     pub fn done(self) -> io::Result<()> {
-        for file in self.files {
-            match fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-}
-
-fn open_pending_lock(control: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(control.join(PENDING_LOCK))
-}
-
-fn checksum(escaped: &[u8]) -> String {
-    Sha256::digest(escaped)[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn escape(path: &RepoPath) -> Vec<u8> {
-    let mut out = Vec::with_capacity(path.as_str().len());
-    for &b in path.as_str().as_bytes() {
-        match b {
-            b'%' => out.extend_from_slice(b"%25"),
-            b'\n' => out.extend_from_slice(b"%0A"),
-            b'\r' => out.extend_from_slice(b"%0D"),
-            other => out.push(other),
+        match self.inner {
+            Some(inner) => inner.done(),
+            None => Ok(()),
         }
     }
-    out
-}
-
-fn unescape(bytes: &[u8]) -> Option<String> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn parse_pending(bytes: &[u8]) -> Vec<RepoPath> {
-    bytes
-        .split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let (sum, escaped) = (line.get(..16)?, line.get(17..)?);
-            if line.get(16) != Some(&b' ') || checksum(escaped).as_bytes() != sum {
-                return None;
-            }
-            RepoPath::parse(&unescape(escaped)?).ok()
-        })
-        .collect()
 }
 
 /// Appends paths to the Layer's pending file for the next lock taker. Safe from many processes
 /// at once and across a kill mid-append. `false` when even the pending file's own lock stayed
 /// busy for `wait` (a drainer is renaming it): the caller marks the Layer dirty instead.
-pub fn append_pending(control: &Path, paths: &[RepoPath], wait: Duration) -> io::Result<bool> {
-    if paths.is_empty() {
-        return Ok(true);
-    }
-    fs::create_dir_all(control)?;
-    let lock = open_pending_lock(control)?;
-    let deadline = Instant::now() + wait;
-    loop {
-        match lock.try_lock_shared() {
-            Ok(()) => break,
-            Err(TryLockError::WouldBlock) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Ok(false);
-                }
-                std::thread::sleep((deadline - now).min(Duration::from_micros(200)));
-            }
-            Err(TryLockError::Error(error)) => return Err(error),
-        }
-    }
-    let mut records = Vec::with_capacity(paths.len() * 48);
-    for path in paths {
-        let escaped = escape(path);
-        records.push(b'\n');
-        records.extend_from_slice(checksum(&escaped).as_bytes());
-        records.push(b' ');
-        records.extend_from_slice(&escaped);
-        records.push(b'\n');
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(control.join(PENDING))?;
-    file.write_all(&records)?;
-    drop(file);
-    lock.unlock()?;
-    Ok(true)
+pub fn append_pending(dirs: &LayerDirs, paths: &[RepoPath], wait: Duration) -> io::Result<bool> {
+    let records: Vec<Record> = paths
+        .iter()
+        .map(|path| Record::Path(on_disk(&dirs.folder, path)))
+        .collect();
+    pending::append_within(&dirs.control.join(PENDING), &records, wait)
 }
 
 fn read_mark(path: &Path) -> io::Result<Option<i64>> {
@@ -307,55 +287,123 @@ mod tests {
         RepoPath::parse(s).unwrap()
     }
 
+    fn dirs(root: &Path) -> LayerDirs {
+        LayerDirs {
+            folder: root.join("work"),
+            control: root.join("control"),
+            stash: root.join("stash"),
+        }
+    }
+
     #[test]
     fn appended_paths_drain_once_and_odd_names_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let odd = [p("a%b"), p("new\nline"), p("ret\rurn"), p("plain/x.rs")];
-        assert!(append_pending(dir.path(), &odd, HOOK_LOCK_WAIT).unwrap());
-        let lock = SaveLock::acquire(dir.path()).unwrap();
-        let drained = lock.take_pending().unwrap();
+        let dirs = dirs(dir.path());
+        let odd = [
+            p("a%b"),
+            p("sp ace/ünï"),
+            p("100% done.txt"),
+            p("plain/x.rs"),
+        ];
+        assert!(append_pending(&dirs, &odd, HOOK_LOCK_WAIT).unwrap());
+        let lock = SaveLock::acquire(&dirs.control).unwrap();
+        let drained = lock.take_pending(&dirs).unwrap();
         let mut want = odd.to_vec();
         want.sort();
         assert_eq!(drained.paths, want);
         drained.done().unwrap();
-        assert!(lock.take_pending().unwrap().paths.is_empty());
-    }
-
-    #[test]
-    fn a_torn_record_spoils_only_itself() {
-        let dir = tempfile::tempdir().unwrap();
-        append_pending(dir.path(), &[p("first")], HOOK_LOCK_WAIT).unwrap();
-        // A writer killed mid-record, then another writer's whole record.
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(dir.path().join(PENDING))
-            .unwrap();
-        file.write_all(b"\n0123456789abcdef par").unwrap();
-        drop(file);
-        append_pending(dir.path(), &[p("second")], HOOK_LOCK_WAIT).unwrap();
-        let lock = SaveLock::acquire(dir.path()).unwrap();
-        assert_eq!(
-            lock.take_pending().unwrap().paths,
-            [p("first"), p("second")]
-        );
+        assert!(lock.take_pending(&dirs).unwrap().paths.is_empty());
     }
 
     #[test]
     fn a_drainer_killed_before_saving_leaves_its_paths_for_the_next() {
         let dir = tempfile::tempdir().unwrap();
-        append_pending(dir.path(), &[p("kept")], HOOK_LOCK_WAIT).unwrap();
-        let lock = SaveLock::acquire(dir.path()).unwrap();
-        let first = lock.take_pending().unwrap();
+        let dirs = dirs(dir.path());
+        append_pending(&dirs, &[p("kept")], HOOK_LOCK_WAIT).unwrap();
+        let lock = SaveLock::acquire(&dirs.control).unwrap();
+        let first = lock.take_pending(&dirs).unwrap();
         assert_eq!(first.paths, [p("kept")]);
         // No done(): the drainer died before saving, and its lock went with it.
         drop(first);
         drop(lock);
-        append_pending(dir.path(), &[p("later")], HOOK_LOCK_WAIT).unwrap();
-        let lock = SaveLock::acquire(dir.path()).unwrap();
-        let second = lock.take_pending().unwrap();
+        append_pending(&dirs, &[p("later")], HOOK_LOCK_WAIT).unwrap();
+        let lock = SaveLock::acquire(&dirs.control).unwrap();
+        let second = lock.take_pending(&dirs).unwrap();
         assert_eq!(second.paths, [p("kept"), p("later")]);
         second.done().unwrap();
-        assert!(lock.take_pending().unwrap().paths.is_empty());
+        assert!(lock.take_pending(&dirs).unwrap().paths.is_empty());
+    }
+
+    #[test]
+    fn journal_records_drain_as_paths_folders_and_lost_coverage() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = dirs(dir.path());
+        let file = dirs.control.join(PENDING);
+        pending::append(
+            &file,
+            &[
+                Record::Path(dirs.folder.join("a.rs")),
+                Record::Hash(dirs.folder.join("db")),
+                Record::Rescan(dirs.folder.join("moved")),
+                Record::Path(dir.path().join("elsewhere")),
+                Record::Unbounded("overflow".into()),
+            ],
+        )
+        .unwrap();
+        let lock = SaveLock::acquire(&dirs.control).unwrap();
+        let drained = lock.take_pending(&dirs).unwrap();
+        assert_eq!(drained.paths, [p("a.rs"), p("db")]);
+        assert_eq!(drained.rescan, [p("moved")]);
+        assert_eq!(drained.unbounded.as_deref(), Some("overflow"));
+    }
+
+    #[test]
+    fn a_sentinel_still_awaited_is_put_back_and_a_finished_one_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = dirs(dir.path());
+        fs::create_dir_all(&dirs.control).unwrap();
+        fs::write(dirs.control.join("sentinel.check.1"), b"").unwrap();
+        let sentinel = |name: &str| {
+            Record::Sentinel(Sentinel {
+                kind: crate::pending::SentinelKind::Check,
+                name: name.into(),
+                generation: 3,
+                kept_since: Some("sentinel.open.1".into()),
+            })
+        };
+        let file = dirs.control.join(PENDING);
+        pending::append(
+            &file,
+            &[sentinel("sentinel.check.1"), sentinel("sentinel.check.0")],
+        )
+        .unwrap();
+        let lock = SaveLock::acquire(&dirs.control).unwrap();
+        lock.take_pending(&dirs).unwrap().done().unwrap();
+        assert_eq!(
+            pending::read(&file).unwrap(),
+            [sentinel("sentinel.check.1")]
+        );
+    }
+
+    #[test]
+    fn an_attached_value_lives_only_while_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = SaveLock::acquire(dir.path()).unwrap();
+        let mut opened = 0;
+        for _ in 0..3 {
+            lock.attached(
+                || {
+                    opened += 1;
+                    Ok(FileLock::try_acquire(&dir.path().join("inner.lock"))?.unwrap())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+        assert_eq!(opened, 1);
+        assert!(FileLock::is_held(&dir.path().join("inner.lock")).unwrap());
+        drop(lock);
+        assert!(!FileLock::is_held(&dir.path().join("inner.lock")).unwrap());
     }
 
     #[test]
