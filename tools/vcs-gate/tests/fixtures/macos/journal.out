@@ -1,0 +1,6 @@
+host os=Darwin kernel=27.2.0 cpus=8
+fsevents_read pairs=1000 misses=0 p50_ms=28.02 p95_ms=634.29 p99_ms=1023.35 max_ms=1691.88
+fsevents_phases reads=100 history_p50_ms=10.74 history_p95_ms=11.28 marker_p50_ms=2.52 marker_p95_ms=12.64 flush_p50_ms=0.033
+fsevents_checkpoints pairs=10000 layers=8 misses=0 unbounded=241 p50_ms=33.27 p99_ms=818.70 wall_s=74.7
+fsevents_replay files=100000 events=100101 found=100000 coverage=clean ms=1370
+mapped_pass processes=850 unreadable=497 regions=9865 cpu_p50_ms=45.04 wall_p50_ms=45.04 wall_max_ms=46.22 interval_s=4.5

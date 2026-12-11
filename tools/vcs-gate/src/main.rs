@@ -191,6 +191,11 @@ fn main() -> ExitCode {
             .collect(),
         None => chosen.iter().map(|p| run(p, &args)).collect(),
     };
+    if runs.is_empty() {
+        let from = args.from.as_deref().unwrap_or(Path::new("?"));
+        eprintln!("vcs-gate: no probe output (NAME.out) in {}", from.display());
+        return ExitCode::from(2);
+    }
     let folder = args.dir.as_ref().map(|d| d.display().to_string());
     let report = Report::new(platform, folder, runs, args.fail_not_measured);
     let json = serde_json::to_string_pretty(&report.json()).expect("a JSON value serializes");

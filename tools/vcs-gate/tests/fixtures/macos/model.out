@@ -1,0 +1,15 @@
+chunk_throughput bytes=268435456 chunks=231 mean_chunk=1162058 mb_per_s=708
+sha256_alone mb_per_s=2169
+chunks_after_1_byte_insert file_bytes=67108864 offset=1000 chunks=61 changed=1
+chunks_after_1_byte_insert file_bytes=67108864 offset=10485760 chunks=61 changed=1
+chunks_after_1_byte_insert file_bytes=67108864 offset=66060288 chunks=61 changed=1
+tree_build shape=flat entries=1000000 nodes=12431 root_levels=4 ms=498.61
+tree_one_change shape=flat entries=1000000 change=edit nodes_written=4 nodes_read=4 ms=0.13
+tree_one_change shape=flat entries=1000000 change=delete nodes_written=4 nodes_read=4 ms=0.09
+tree_one_change shape=flat entries=1000000 change=insert nodes_written=5 nodes_read=5 ms=0.11
+tree_diff shape=flat entries=1000000 differing_paths=100 nodes_read=344 ms=7.27
+tree_build shape=nested entries=1000000 nodes=25712 root_levels=1 ms=991.17
+tree_one_change shape=nested entries=1000000 change=edit nodes_written=5 nodes_read=5 ms=0.10
+tree_one_change shape=nested entries=1000000 change=delete nodes_written=5 nodes_read=5 ms=0.05
+tree_one_change shape=nested entries=1000000 change=insert nodes_written=5 nodes_read=5 ms=0.05
+tree_diff shape=nested entries=1000000 differing_paths=100 nodes_read=592 ms=3.05

@@ -1,0 +1,16 @@
+volume filesystem=apfs tier=Clone primitive=Clonefile cores=8 ram_gb=16
+probe_idle n=50 p50_ms=4.97 p95_ms=5.05 p99_ms=56.40 max_ms=56.40
+base_index_build files=100000 build_ms=51.59 verify_ms=23.11 file_kb=8446
+base_index_lookup files=100000 open_ms=0.03 n=1000 p50_ms=0.00 p95_ms=0.00 p99_ms=0.01 max_ms=0.01 resident_open_kb=80 resident_after_kb=8592
+base_index_lookup files=100000 open_ms=0.03 n=100000 p50_ms=0.00 p95_ms=0.00 p99_ms=0.00 max_ms=0.02 resident_open_kb=80 resident_after_kb=10160
+base_index_build files=1000000 build_ms=425.72 verify_ms=213.13 file_kb=86366
+base_index_lookup files=1000000 open_ms=0.03 n=1000 p50_ms=0.00 p95_ms=0.01 p99_ms=0.01 max_ms=0.03 resident_open_kb=80 resident_after_kb=57136
+base_index_lookup files=1000000 open_ms=0.03 n=100000 p50_ms=0.00 p95_ms=0.00 p99_ms=0.00 max_ms=0.02 resident_open_kb=80 resident_after_kb=88080
+base_build files=100000 entries=110521 build_ms=15769.87
+create_return n=100 p50_ms=7.88 p95_ms=9.25 p99_ms=9.73 max_ms=16.47
+ready_full entries=110521 n=20 p50_ms=1291.99 p95_ms=1308.17 p99_ms=1329.72 max_ms=1329.72
+ready_scope entries=11053 n=20 p50_ms=155.29 p95_ms=165.07 p99_ms=166.72 max_ms=166.72
+spare_claim n=10 p50_ms=16.73 p95_ms=24.61 p99_ms=24.61 max_ms=24.61
+creates_at_once n=100 clone_limit=4 all_ready_ms=158454.42 return_p95_ms=20378.03 ready_p50_ms=78075.85 ready_p95_ms=150272.43
+probe_during_creates n=2405 p50_ms=9.75 p95_ms=17.36 p99_ms=25.29 max_ms=80.99
+cleanup ms=594202.71

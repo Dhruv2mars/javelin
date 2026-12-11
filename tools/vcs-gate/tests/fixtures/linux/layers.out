@@ -1,0 +1,13 @@
+volume filesystem=xfs tier=Clone primitive=Reflink cores=4 ram_gb=8
+probe_idle n=50 p50_ms=0.60 p95_ms=0.80 p99_ms=0.84 max_ms=0.90
+base_index_build files=100000 build_ms=150.00 verify_ms=40.00 file_kb=9000
+base_index_lookup files=100000 open_ms=0.10 n=1000 p50_ms=0.00 p95_ms=0.01 p99_ms=0.01 max_ms=0.02 resident_open_kb=16 resident_after_kb=900
+base_index_lookup files=100000 open_ms=0.10 n=100000 p50_ms=0.00 p95_ms=0.01 p99_ms=0.01 max_ms=0.05 resident_open_kb=16 resident_after_kb=9000
+base_build files=100000 entries=110526 build_ms=9000.00
+create_return n=100 p50_ms=3.00 p95_ms=5.00 p99_ms=8.00 max_ms=9.00
+ready_full entries=110526 n=20 p50_ms=2100.00 p95_ms=2300.00 p99_ms=2400.00 max_ms=2400.00
+ready_scope entries=11052 n=20 p50_ms=70.00 p95_ms=90.00 p99_ms=95.00 max_ms=95.00
+spare_claim n=10 p50_ms=2.00 p95_ms=3.00 p99_ms=3.00 max_ms=3.00
+creates_at_once n=100 clone_limit=4 all_ready_ms=60000.00 return_p95_ms=40.00 ready_p50_ms=30000.00 ready_p95_ms=57000.00
+probe_during_creates n=1200 p50_ms=3.00 p95_ms=20.00 p99_ms=41.00 max_ms=60.00
+cleanup ms=5000.00

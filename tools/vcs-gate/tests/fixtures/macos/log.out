@@ -1,0 +1,7 @@
+os_full_flush bytes=4096 count=200 p50_ms=3.97 p95_ms=5.79 p99_ms=9.03
+log_append size=1024 count=50000 appends_per_s=209032 mb_per_s=214.0 us_per_append=4.8
+log_append size=65536 count=4000 appends_per_s=14039 mb_per_s=920.1 us_per_append=71.2
+log_large_save files=4 file_mib=64 mb_per_s=942 then_checkpoint_ms=5.7
+log_checkpoint count=200 p50_ms=3.89 p95_ms=5.13 p99_ms=8.42 max_ms=21.64
+log_open records=100300 segments=1 mb=27.9 writer_open_ms=0.18 reader_open_ms=0.08 status_ms=0.08 writer_open_no_hint_ms=4.67 replay_ms=32.4 paths=500
+log_reclaim edits=1000 size=102400 ms=69 bytes_before=102481258 bytes_after=185142 bytes_freed=102296116 saves_reclaimed=999 segments_rewritten=2

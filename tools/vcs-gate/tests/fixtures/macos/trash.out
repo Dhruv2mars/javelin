@@ -1,0 +1,6 @@
+procs processes=854 uninspectable=505 pass_p50_ms=54.0 pass_p95_ms=56.4
+hibernate_to_stub files=100000 runs=20 p50_ms=317 p95_ms=336 max_ms=976
+hibernate_whole files=100000 ms=1124
+drain_checked files=100000 entries=101011 mb=435 s=13.7 files_per_s=7300 uncached_read_mb_per_s=32
+hibernate_many layers=10 files_each=100000 all_stubbed_s=14.9 drain_s=162.7 probe_p99_ms=14.2 probe_samples=5550 idle_probe_p99_ms=8.2
+delete_in_place layers=10 files_each=100000 wall_s=37.3 probe_p99_ms=10.8 probe_samples=1214

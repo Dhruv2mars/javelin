@@ -1,0 +1,6 @@
+chunk_throughput bytes=268435456 chunks=1024 mean_chunk=262144 mb_per_s=900
+sha256_alone mb_per_s=1800
+chunks_after_1_byte_insert file_bytes=67108864 offset=1000 chunks=256 changed=1
+tree_build shape=flat entries=1000000 nodes=12000 root_levels=3 ms=900.00
+tree_one_change shape=flat entries=1000000 change=edit nodes_written=3 nodes_read=3 ms=0.05
+tree_diff shape=flat entries=1000000 differing_paths=100 nodes_read=250 ms=1.20

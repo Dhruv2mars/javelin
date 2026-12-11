@@ -1,0 +1,3 @@
+sender_start trials=20 p50_ms=6.0 p95_ms=9.0 max_ms=12.0
+sender_latency samples=6000 unacked=0 p50_ms=2100 p95_ms=2400 max_ms=2900
+sender_load layers=100 seconds=60 saves=6000 cpu_s=1.10 cpu_pct_of_core=1.83 rss_peak_kb=24000

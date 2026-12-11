@@ -1,0 +1,12 @@
+setup files=100000 create_ms=6450
+scan_warm files=100000 runs=20 p50_ms=92.3 p95_ms=96.2
+setup evict_files=277396 create_ms=18015
+scan_cold files=100000 evict_files=277396 runs=20 p50_ms=326.5 p95_ms=351.7
+scan_changed_1pct files=100000 changed=1000 runs=20 p50_ms=428.1 p95_ms=527.3 saved_per_run=1000 hashed_per_run=4737
+hook_exact files=1 index_entries=20000 runs=50 p50_ms=8.74 p95_ms=9.01 queued_per_run=0
+hook_exact files=10 index_entries=20000 runs=50 p50_ms=10.54 p95_ms=11.14 queued_per_run=0
+hook_exact files=100 index_entries=20000 runs=50 p50_ms=17.12 p95_ms=18.33 queued_per_run=1714
+index paths=1000 snapshot_bytes=112962 load_p50_ms=0.32 load_p95_ms=0.35 log_bytes=124906 log_load_p50_ms=0.24 log_load_p95_ms=0.26
+index paths=100000 snapshot_bytes=11488962 load_p50_ms=29.87 load_p95_ms=30.34 log_bytes=12688906 log_load_p50_ms=34.59 log_load_p95_ms=35.30
+secret_check text=source mb=34 mb_per_s=86 findings=0
+secret_check text=dense mb=34 mb_per_s=157 findings=0

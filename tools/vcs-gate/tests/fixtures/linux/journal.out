@@ -1,0 +1,4 @@
+host os=Linux kernel=6.18.0 cpus=4
+watcher_load files=200000 events=533000 routed=533000 paths=200000 wall_s=9.80 events_per_s=54388 reader_cpu_s=1.10 maxrss_kb=2400 overflows=0 generation=1
+watcher_sentinels pairs=10000 misses=0 timeouts=0 p50_ms=0.200 p99_ms=1.100 max_ms=4.000 overflows=0 parse_errors=0 append_errors=0
+mapped_pass processes=664 unreadable=0 regions=12000 cpu_p50_ms=6.00 wall_p50_ms=7.00 wall_max_ms=11.00 interval_s=30.0
