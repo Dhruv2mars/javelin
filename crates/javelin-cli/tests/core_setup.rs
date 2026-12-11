@@ -177,6 +177,65 @@ fn hooks_install_is_idempotent_reversible_and_keeps_the_users_hooks() {
 }
 
 #[test]
+fn hooks_install_writes_through_a_link_and_keeps_the_files_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = Root::new(BASE);
+    // The user's settings live in a dotfiles folder, private, behind a link.
+    let real = root.home.join("dotfiles/settings.json");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    let mine = json!({"env": {"TOKEN": "private"}});
+    fs::write(&real, serde_json::to_vec_pretty(&mine).unwrap()).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = root.home.join(".claude/settings.json");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    symlink(&real, &link).unwrap();
+    let stands = |what: &str| {
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{what}: the link was replaced"
+        );
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{what}: the file's permissions changed"
+        );
+    };
+
+    root.run(&["hooks", "install", "--agent", "claude-code"])
+        .result();
+    stands("install");
+    assert_eq!(read(&real)["env"], mine["env"]);
+    assert!(read(&real)["hooks"]["Stop"].is_array());
+    let backup = root.home.join(".claude/settings.json.javelin-backup");
+    assert_eq!(
+        fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    root.run(&["hooks", "uninstall", "--agent", "claude-code"])
+        .result();
+    stands("uninstall");
+    assert_eq!(read(&real), mine);
+
+    // A link to a missing file is refused and left as it is.
+    let dangling = root.home.join(".gemini/settings.json");
+    fs::create_dir_all(dangling.parent().unwrap()).unwrap();
+    symlink(root.home.join("dotfiles/gone.json"), &dangling).unwrap();
+    let refused = root.run(&["hooks", "install", "--agent", "gemini-cli"]);
+    assert_eq!(refused.code(), "invalid_input");
+    assert!(
+        fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!root.home.join("dotfiles/gone.json").exists());
+}
+
+#[test]
 fn installed_hook_commands_run_this_binary_and_save_into_the_layer() {
     let root = Root::new(BASE);
     root.run(&["hooks", "install", "--agent", "claude-code"])

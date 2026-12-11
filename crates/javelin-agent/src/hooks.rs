@@ -9,6 +9,7 @@
 
 use std::{
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -185,7 +186,13 @@ fn load(tool: Tool, path: &Path) -> Result<(Value, bool), Failure> {
             }
             Ok((value, true))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((tool.empty(), false)),
+        // A link whose file is gone is the user's to mend: writing there would replace the link.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && fs::symlink_metadata(path).is_ok() =>
+        {
+            Err(refuse(path, "a link to a file that is missing"))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((tool.empty(), false)),
         Err(error) => Err(refuse(path, &error.to_string())),
     }
 }
@@ -278,13 +285,63 @@ fn backup_of(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Writes the tool's file where the old one is: through a link to the file it names (a
+/// dotfiles folder keeps its link) and with the old file's permissions (a settings file its
+/// owner keeps private stays private).
 fn save(path: &Path, doc: &Value) -> Result<(), Failure> {
     let mut text = serde_json::to_string_pretty(doc).map_err(|e| refuse(path, &e.to_string()))?;
     text.push('\n');
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| refuse(path, &e.to_string()))?;
     }
-    javelin_os::write_atomic(path, text.as_bytes(), true).map_err(|e| refuse(path, &e.to_string()))
+    let written = match fs::canonicalize(path) {
+        Ok(target) => fs::metadata(&target)
+            .and_then(|old| replace(&target, text.as_bytes(), old.permissions())),
+        Err(_) => javelin_os::write_atomic(path, text.as_bytes(), true),
+    };
+    written.map_err(|e| refuse(path, &e.to_string()))
+}
+
+/// Replaces an existing file atomically and durably. The new file is private from its first
+/// byte and takes the old one's permissions before any content is in it, so the content is
+/// never readable by more people than the old file was.
+fn replace(target: &Path, bytes: &[u8], permissions: fs::Permissions) -> io::Result<()> {
+    let dir = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut next = 0_u32;
+    let (temp, mut file) = loop {
+        let mut temp_name = name.to_os_string();
+        temp_name.push(format!(".tmp.{}.{next}", std::process::id()));
+        let temp = dir.join(temp_name);
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            // A killed process that had this ID left the name behind: take the next one.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => next += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file
+        .set_permissions(permissions)
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| javelin_os::full_flush(&file))
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temp, target)
+        });
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    javelin_os::flush_dir(dir)
 }
 
 /// How a tool's file stands against what this binary would install.
@@ -497,6 +554,15 @@ pub fn uninstall(args: &Args, env: &Env) -> Outcome {
         let (before, _) = load(tool, &file)?;
         let mut doc = before.clone();
         let removed = strip(tool, &file, &mut doc)?;
+        // Install made the "hooks" object when the file had none: an empty one goes with it.
+        if removed > 0
+            && let Some(object) = doc.as_object_mut()
+            && object
+                .get("hooks")
+                .is_some_and(|h| h.as_object().is_some_and(Map::is_empty))
+        {
+            object.remove("hooks");
+        }
         let status = if removed == 0 {
             "absent"
         } else if is_empty(tool, &doc) && !backup_of(&file).exists() {
