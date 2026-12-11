@@ -138,6 +138,10 @@ struct State {
     rebases: BTreeMap<ActionId, (ContentId, Position)>,
     #[serde(default)]
     rebase_log: Vec<RebaseRecord>,
+    /// The World already holds versions `1..=head` (bases a test built on the machine), so a
+    /// Publish becomes version `head + 1` and later.
+    #[serde(default)]
+    head: u64,
 }
 
 /// One applied rebase, for checks.
@@ -267,6 +271,14 @@ impl MockNode {
     pub fn hold_contents(&self, ids: &[ContentId]) -> io::Result<()> {
         self.state(|state| {
             state.known.extend(ids.iter().copied());
+            ((), true)
+        })
+    }
+
+    /// The World already holds versions `1..=head`: the next Publish becomes `head + 1`.
+    pub fn set_head(&self, head: u64) -> io::Result<()> {
+        self.state(|state| {
+            state.head = head;
             ((), true)
         })
     }
@@ -663,7 +675,7 @@ impl State {
                 paths: conflicts.into_iter().collect(),
             });
         }
-        let number = self.versions.len() as u64 + 1;
+        let number = self.head + self.versions.len() as u64 + 1;
         self.versions.push(VersionRecord {
             number,
             layer: request.layer,
