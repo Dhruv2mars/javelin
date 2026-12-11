@@ -60,6 +60,23 @@ list is empty. The full harness and its controls are described in
 [tools/workspace-probe/README.md](tools/workspace-probe/README.md). World bases are sealed
 with mode 000, so run `chmod -R u+rwx` on the run directory before deleting it.
 
+## Timings on a shared machine
+
+Several agents share one Mac, and a timing taken beside another agent's workload tells
+nothing. Run every probe or benchmark that reports a timing (`tools/vcs-probes/*.sh`, the
+ignored `*_bench` tests, `examples/capture_bench`, layer-bench, storage-bench) through
+[tools/quiet-host.sh](tools/quiet-host.sh), and have probe scripts `exec` their measuring
+binary through it after the build:
+
+```sh
+tools/quiet-host.sh cargo test --locked --release --test publish_bench -- --ignored
+```
+
+It takes one host-wide lock and refuses (exit 75, `host busy`) when another timing run
+holds it or the load average is above the CPU count, so a timing it prints was taken with
+the host to itself. `JAVELIN_QUIET_WAIT=SECONDS` waits instead of refusing at once. CI's
+bench jobs run on runners of their own and do not need it.
+
 ## Commits and pull requests
 
 - Branch from `main`. Keep one task per branch.

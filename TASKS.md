@@ -218,6 +218,17 @@ every push (`.buildkite/pipeline.yml`).
   page-cache memory with a mismatched `-wal`), libsqlite3-sys 0.38.2 via rusqlite 0.40.2.
   Fix: a rusqlite that takes libsqlite3-sys >= 0.39. Found 2026-11-22.
 
+## Timings serialized on the host (t3/serialize-host-timing-probes, 2026-12-11)
+
+- [x] `tools/quiet-host.sh`: one host-wide lock (symlink to the owner PID, stale owners
+  cleared) and a load-average limit; refuses with exit 75 `host busy` instead of reporting
+  a timing taken under contention. Tests: `tools/ci/quiet-host.test.ts` (two probes at once,
+  wait mode, load refusal, stale lock, lost lock). Found: VCS wave timings (#222, #241, #203)
+  were invalidated by other agents' runs on the same Mac.
+- [ ] Probe scripts on the VCS branches (`tools/vcs-probes/{layers,capture,journal,model,
+  log,sender,trash}.sh`, not on main yet) `exec` their probe through `tools/quiet-host.sh`
+  once they rebase onto main: `exec tools/quiet-host.sh target/release/examples/X_probe ...`.
+
 ## CI under one minute (ci/sub-1min, 2026-12-06)
 
 One trail. Target: every required check's result under 1 minute at p95 from push; slowest job
