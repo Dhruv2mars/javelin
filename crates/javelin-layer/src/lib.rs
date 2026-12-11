@@ -29,7 +29,9 @@ mod sink;
 mod status;
 pub mod tree;
 
-#[cfg(test)]
+// The runtime refuses Windows before changing anything (`at::require`), so its tests run on
+// Unix only.
+#[cfg(all(test, unix))]
 mod tests;
 
 pub use base::MappedBase;

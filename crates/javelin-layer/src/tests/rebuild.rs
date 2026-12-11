@@ -10,13 +10,11 @@ use javelin_model::Mode;
 use super::support::*;
 use crate::rebuild::rebuild;
 
-#[cfg(unix)]
 fn chmod(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn a_rebuild_from_base_and_log_is_the_folder_byte_for_byte() {
     let fx = Fixture::new(&[
