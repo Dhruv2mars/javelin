@@ -11,7 +11,7 @@ use std::{
 };
 
 use javelin_capture::Checkpoint;
-use javelin_machine::{Machine, Scope};
+use javelin_machine::Machine;
 use javelin_model::LayerId;
 use javelin_sender::{Settings as SenderSettings, mock::MockNode, sync_interactive};
 
@@ -77,7 +77,7 @@ const PUBLISH_POINTS: [(&str, &str); 6] = [
 fn a_publish_killed_at_any_step_is_finished_by_the_next_command_and_sent_as_one_request() {
     for (point, var) in PUBLISH_POINTS {
         let fx = Fixture::shared_node(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         edit(&fx, &id, "a.txt", b"published once");
         kill_at(&fx, &id, "publish", var, point);
         // The next command: the machine's pass first, then the queue drains.
@@ -148,7 +148,7 @@ fn a_recovery_killed_at_any_step_is_finished_by_the_next() {
         "recover:checked",
     ] {
         let fx = Fixture::shared_node(&[text("torn.txt", "base")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         edit(&fx, &id, "torn.txt", b"logged");
         let Checkpoint::Complete { .. } = fx.runtime.checkpoint(&id, None).unwrap() else {
             panic!("pending");

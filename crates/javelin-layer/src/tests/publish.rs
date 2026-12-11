@@ -4,7 +4,6 @@
 use std::{fs, path::PathBuf, time::Duration};
 
 use javelin_capture::Checkpoint;
-use javelin_machine::Scope;
 use javelin_model::{ErrorCode, LayerId, Position};
 use javelin_os::ProcessRef;
 use javelin_sender::{Interactive, ParkReason, Settings as SenderSettings, mock::Faults};
@@ -61,7 +60,7 @@ fn blocked_code(result: crate::Result<Publication>) -> (ErrorCode, Vec<javelin_m
 #[test]
 fn section_9_a_publish_sends_the_change_list_to_its_checkpoint_and_records_the_version() {
     let fx = Fixture::new(&[text("a.txt", "a"), text("b.txt", "b")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"a2");
     delete(&fx, &id, "b.txt");
     edit(&fx, &id, "c.txt", b"c");
@@ -121,7 +120,7 @@ fn section_9_a_publish_sends_the_change_list_to_its_checkpoint_and_records_the_v
 #[test]
 fn section_9_one_outstanding_publish_per_layer() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"first");
     faults(
         &fx,
@@ -164,7 +163,7 @@ fn section_9_one_outstanding_publish_per_layer() {
 #[test]
 fn section_10_an_offline_publish_is_queued_and_sent_unchanged_when_the_node_is_back() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     faults(&fx, offline());
     edit(&fx, &id, "a.txt", b"offline one");
     let Publication::Queued {
@@ -219,7 +218,7 @@ fn section_10_an_offline_publish_is_queued_and_sent_unchanged_when_the_node_is_b
 #[test]
 fn section_9_a_queued_publish_is_not_blocked_by_holds_created_after_it() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     faults(&fx, offline());
     edit(&fx, &id, "a.txt", b"queued");
     let Publication::Queued { action, .. } = publish(&fx, &fx.runtime, &id).unwrap() else {
@@ -248,7 +247,7 @@ const PRIVATE_KEY: &[u8] =
 #[test]
 fn section_9_holds_and_open_sibling_turns_refuse_before_anything_is_queued() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let held = fx.layer(Scope::full());
+    let held = fx.layer(fx.whole());
     edit(&fx, &held, "a.txt", b"edited");
     edit(&fx, &held, "key.pem", PRIVATE_KEY);
     let (code, paths) = blocked_code(publish(&fx, &fx.runtime, &held));
@@ -263,7 +262,7 @@ fn section_9_holds_and_open_sibling_turns_refuse_before_anything_is_queued() {
     assert_eq!(paths, [p("key.pem")]);
     assert_eq!(fx.runtime.queue().read_publish(held).unwrap(), None);
 
-    let busy = fx.layer(Scope::full());
+    let busy = fx.layer(fx.whole());
     edit(&fx, &busy, "a.txt", b"edited");
     let control = fx.runtime.paths(&busy).control_dir();
     javelin_capture::turn::open_turn(&control, "other-session", ProcessRef::current().unwrap())
@@ -293,9 +292,9 @@ fn section_9_holds_and_open_sibling_turns_refuse_before_anything_is_queued() {
 #[test]
 fn section_9_when_the_world_moved_disjoint_publishes_apply_and_overlapping_ones_conflict() {
     let fx = Fixture::new(&[text("a.txt", "a"), text("b.txt", "b")]);
-    let first = fx.layer(Scope::full());
-    let disjoint = fx.layer(Scope::full());
-    let overlapping = fx.layer(Scope::full());
+    let first = fx.layer(fx.whole());
+    let disjoint = fx.layer(fx.whole());
+    let overlapping = fx.layer(fx.whole());
     edit(&fx, &first, "a.txt", b"first");
     edit(&fx, &disjoint, "b.txt", b"disjoint");
     edit(&fx, &overlapping, "a.txt", b"overlapping");
@@ -344,7 +343,7 @@ fn section_9_a_refused_publish_parks_with_the_nodes_code() {
         ("layer_diverged", ParkReason::LayerDiverged),
     ] {
         let fx = Fixture::new(&[text("a.txt", "a")]);
-        let id = fx.layer(Scope::full());
+        let id = fx.layer(fx.whole());
         edit(&fx, &id, "Foo.txt", b"collides");
         faults(
             &fx,
@@ -374,7 +373,7 @@ fn section_9_a_refused_publish_parks_with_the_nodes_code() {
 #[test]
 fn section_10_a_queued_snapshot_is_durable_before_publish_returns() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"queued");
     let snapshot = fx.runtime.queue_publish(&id, &quick()).unwrap();
     let positions = javelin_log::positions(fx.runtime.paths(&id).log_dir()).unwrap();

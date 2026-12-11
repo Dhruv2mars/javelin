@@ -13,7 +13,7 @@ use std::{
 
 use javelin_capture::Checkpoint;
 use javelin_log::{ContentRead, LogReader, PathState};
-use javelin_machine::{Machine, Scope};
+use javelin_machine::Machine;
 use javelin_model::{LayerId, Position};
 use javelin_sender::{Interactive, Parts, Settings as SenderSettings, mock::Faults};
 
@@ -124,7 +124,7 @@ fn section_10_an_unclean_start_settles_every_path_by_the_table() {
         text("gone.txt", "gone"),
         text("after.txt", "base"),
     ]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "earlier.txt", b"v1");
     checkpoint(&fx.runtime, &id);
     edit(&fx, &id, "earlier.txt", b"v2");
@@ -211,7 +211,7 @@ fn section_10_an_unclean_start_settles_every_path_by_the_table() {
 #[test]
 fn section_10_a_torn_log_tail_is_cut_and_the_folder_checked_against_the_rest() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"kept");
     let kept = checkpoint(&fx.runtime, &id);
     let log_dir = fx.runtime.paths(&id).log_dir();
@@ -241,7 +241,7 @@ fn section_10_a_torn_log_tail_is_cut_and_the_folder_checked_against_the_rest() {
 #[test]
 fn section_10_with_the_node_reachable_its_tail_beyond_the_local_log_is_appended() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"one");
     checkpoint(&fx.runtime, &id);
     assert!(matches!(fx.sync(), Interactive::Done { .. }));
@@ -284,7 +284,7 @@ fn section_10_with_the_node_reachable_its_tail_beyond_the_local_log_is_appended(
 #[test]
 fn section_10_offline_at_restart_the_local_log_wins_and_its_suffix_is_resent() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"shared");
     checkpoint(&fx.runtime, &id);
     assert!(matches!(fx.sync(), Interactive::Done { .. }));
@@ -343,7 +343,7 @@ fn section_10_offline_at_restart_the_local_log_wins_and_its_suffix_is_resent() {
 fn section_10_offline_work_uploads_in_order_when_the_node_is_back() {
     let fx = Fixture::new(&base_files());
     let idle = idle_layer(&fx);
-    let busy = fx.layer(Scope::full());
+    let busy = fx.layer(fx.whole());
     fx.node
         .set_faults(Faults {
             unreachable: true,
@@ -385,7 +385,7 @@ fn section_10_offline_work_uploads_in_order_when_the_node_is_back() {
 #[test]
 fn section_10_a_queued_publish_survives_a_restart_and_goes_unchanged() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     fx.node
         .set_faults(Faults {
             unreachable: true,
@@ -419,7 +419,7 @@ fn section_10_a_queued_publish_survives_a_restart_and_goes_unchanged() {
 #[test]
 fn section_9_an_answer_given_after_the_client_died_is_found_by_action_id() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "a.txt", b"published while nobody listened");
     fx.node
         .set_faults(Faults {
@@ -450,7 +450,7 @@ fn section_9_an_answer_given_after_the_client_died_is_found_by_action_id() {
 #[test]
 fn section_13_recovery_with_nothing_to_do_changes_nothing_and_then_costs_one_read() {
     let fx = Fixture::new(&[text("a.txt", "a")]);
-    let ids: Vec<LayerId> = (0..3).map(|_| fx.layer(Scope::full())).collect();
+    let ids: Vec<LayerId> = (0..3).map(|_| fx.layer(fx.whole())).collect();
     for id in &ids {
         edit(&fx, id, "a.txt", b"edited");
     }
@@ -481,7 +481,7 @@ fn section_13_recovery_with_nothing_to_do_changes_nothing_and_then_costs_one_rea
 #[test]
 fn section_10_two_recoveries_racing_recover_each_layer_once() {
     let fx = Fixture::new(&[text("torn.txt", "base")]);
-    let ids: Vec<LayerId> = (0..4).map(|_| fx.layer(Scope::full())).collect();
+    let ids: Vec<LayerId> = (0..4).map(|_| fx.layer(fx.whole())).collect();
     let mut booted = UNIX_EPOCH;
     for id in &ids {
         edit(&fx, id, "torn.txt", b"logged");
@@ -535,7 +535,7 @@ fn section_10_two_recoveries_racing_recover_each_layer_once() {
 #[test]
 fn section_10_recovery_never_writes_through_a_link_that_replaced_a_folder() {
     let fx = Fixture::new(&[text("dir/a.txt", "a"), text("same.txt", "same")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "same.txt", b"v1");
     checkpoint(&fx.runtime, &id);
     restart_layers(&fx, &[id], Some(SystemTime::now() - Duration::from_secs(1)));
@@ -567,7 +567,7 @@ fn section_10_recovery_never_writes_through_a_link_that_replaced_a_folder() {
 #[test]
 fn section_10_recovery_finishes_when_a_file_replaced_a_folder_after_the_restart() {
     let fx = Fixture::new(&[text("docs/b.txt", "b"), text("same.txt", "same")]);
-    let id = fx.layer(Scope::full());
+    let id = fx.layer(fx.whole());
     edit(&fx, &id, "same.txt", b"v1");
     checkpoint(&fx.runtime, &id);
     restart_layers(&fx, &[id], Some(SystemTime::now() - Duration::from_secs(1)));
