@@ -42,9 +42,12 @@ is ticked when the area is built, verified here and through its Sol review.
 - [ ] 3b. Trash queue with the byte check, hibernation, sparse scope (`feat/vcs-trash`, trail 147).
   Built: 48 tests, a SIGKILL at each step of a trash move, a drain, hibernation 1 to 8, reopen,
   widen and narrow; hibernate to stub for 100k files p50 435 ms (target 2 s); checked drain 4.1k
-  to 5.6k files/s. Sol round 1: 15 findings; and on Linux 20 tests fail because processes of
-  other users cannot be inspected and count as busy. Fixes in progress. Not built: close and
-  the recovery folder, warm-folder re-clone.
+  to 5.6k files/s. Sol round 1: 15 findings, all fixed (75 tests); round 2 pending.
+  On Linux every hibernate, narrow, drain and Update test failed (28 on the VM): a login's own
+  `systemd --user`, `(sd-pam)` and `sshd-session` refuse inspection and counted as busy. Fixed:
+  a refused process of this user that is non-dumpable or holds a capability this process lacks
+  is reported as the system's, not counted (`37de16a`). Not built: close and the recovery
+  folder, warm-folder re-clone.
 - [ ] 4a. Capture: ignores, holds, guards, index and stat scan, save lock, hooks, checkpoints
   (`feat/vcs-capture`, trail 152). Built: 61 tests; stat scan of 100k files warm p95 127 ms
   (target 300 ms); hook for 1 file p95 19.4 ms, 10 files 28.5 ms (budget 30 ms) with an index of
@@ -52,13 +55,16 @@ is ticked when the area is built, verified here and through its Sol review.
   alone is 31 ms. Sol review pending.
 - [ ] 4b. Change journals: FSEvents reader and cursors, the Linux fanotify watcher, the mapped
   pass (`feat/vcs-journal`, trail 154). Built: 38 tests on real FSEvents; 1,000 write-then-read
-  pairs and 10,000 checkpoint pairs with zero misses. Open: the fanotify kernel glue has never
-  run (9 root-only tests wait for the Linux VM). Sol review pending.
+  pairs and 10,000 checkpoint pairs with zero misses. The fanotify kernel glue ran on the
+  Linux VM as root: 10 tests pass, 10,000 write-then-sentinel pairs with zero misses. Sol review
+  pending.
 - [ ] 5. Process model: sender, lock, queue items, OS retry job, node trait and mock
   (`feat/vcs-sender`, trail 146). Built: 64 tests over an injected clock, 20 runs in a row. Sol
   round 1: 11 findings, 9 fixed, the unused offline-suffix exchange deleted, batch-ID replay
-  disputed from the spec; round 2 pending. Open: launchd did not start the job at load; check
-  at a real login.
+  disputed from the spec (accepted). Round 2: six findings (S2, S5, S6, S12, S13, S14), all fixed
+  with a failing test each except the S14 refactor; 70 tests, 20 runs in a row; round 3 pending.
+  Open: launchd did not start the job at load; check at a real login. On Linux the systemd path
+  unit ran the command when an item appeared and not when the queue was empty.
 
 Wave 2 (after wave 1 is integrated at the stack tip):
 - [ ] The Layer runtime: one crate binding the pieces. Saves and checkpoints go to the real
@@ -69,7 +75,29 @@ Wave 2 (after wave 1 is integrated at the stack tip):
   journal each define the third).
 - [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6).
 - [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7).
-- [ ] Linux verification on the Instabox VM (XFS reflink, fanotify, systemd path unit, kill tests).
+- [x] Linux verification on the Instabox VM (2026-12-11; Debian 13, kernel 6.18, 4 vCPU, 8 GB;
+  loop-backed XFS with reflink and ext4; stack tip `34e7532` plus `37de16a`). Tests: 371 pass on
+  each filesystem (os 12, model 35, log 48, sender 64, machine 123 with the kill tests, capture
+  89) and the 10 root-only fanotify tests. Probes (release):
+  - model: chunking 786 MB/s; 1M-entry tree build 721 ms; one change writes 4 to 5 nodes; a
+    100-path diff 3 to 5.5 ms.
+  - log: 789k appends/s at 1 KiB; checkpoint p50 0.26 ms, where a full flush costs 0.23 ms (a
+    virtual disk: not a real device flush); writer open 0.08 ms.
+  - sender: start p50 1.3 ms; 100 Layers saving each second for 60 s cost 0.47% of a core and
+    5.6 MB; save to acknowledged p50 1.0 s, p95 1.9 s against the mock.
+  - capture: stat scan of 100k files p95 53 ms warm, 60 ms cold; hook p95 8.4 ms for 1 file,
+    10.7 ms for 100; index load at 100k paths 34 ms.
+  - journal: the fanotify reader took 268k events/s (551k events, 1.43 s CPU, 70 MB, no
+    overflow); sentinel wait p99 0.38 ms; mapped pass 3 ms.
+  - trash on XFS: hibernate to stub for 100k files p50 111 ms; checked drain 24k files/s; 10
+    Layers stubbed in 2.4 s, drained in 43 s against 13.4 s deleting in place.
+  - layers on XFS: create returns p95 0.9 ms; a full 110k-entry Layer ready p95 2.6 to 2.9 s
+    (target 1.5 s: missed on this VM); a scoped 11k-entry Layer p95 297 ms (target 100 ms:
+    missed); spare claim p50 9.4 ms; 50 creates at once all ready in 86 s, return p95 38 ms,
+    load probe p99 61 ms meanwhile. On ext4 (sparse only, 20k files): ready 27 ms for 2,253
+    entries.
+  The box was cleaned (mounts, images, source, cargo cache, `btrfs-progs`) and stopped. Not run
+  on Linux: the sender round-2 fixes (CI covers them) and btrfs (the VM kernel has none).
 - [ ] Proof-gate runner over `tools/vcs-probes/` against the section 13 numbers.
 
 Conflicts between the existing code and the locked spec (the spec wins):
@@ -111,6 +139,12 @@ Follow-ups found on the way:
   record waits on the clones' metadata. F_BARRIERFSYNC would fix it at a durability cost: an
   owner decision.
 - FSEvents history purged by age without a UUID change is not detected.
+- Linux: the disk reserve counts bytes only. The layers probe's burst of 100 creates ran a 16 GB
+  XFS volume out of inodes (XFS caps inode space at 25% of a small volume) and failed inside
+  materialize with ENOSPC while bytes were free. The create check should also count free inodes
+  (`statvfs` `f_favail`) against the Layer's entries.
+- Linux ready times miss both targets on the 4-vCPU VM (full 2.6 s, scoped 0.3 s); measure on
+  the reference Linux machine before tuning.
 - Windows: a durable `write_atomic` flushes the renamed file to force NTFS's log through the
   rename; no power-cut test has confirmed it. A Windows materializer must check by identity
   that a folder it writes into is not `.javelin` (NTFS short names vary). Neither matters until
@@ -398,6 +432,7 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-11 | javelin-sender offline-exit test (failed once for the reviewer: exit at 32.5 s, not 32.0 s) | caught regression | the sender could start an offline retry at its idle deadline, depending on backoff jitter, and then stay up for it; it now counts its reasons to stay before it dispatches |
 | 2026-12-11 | javelin-capture kill test for the pending file (during development) | change detector | its marker parser expected `@@ready` on a line of its own; libtest prints the test name on the same line |
 | 2026-12-11 | javelin-capture lock test (during development) | change detector | it modelled a killed drainer that still held its lock, which a dead process cannot do |
+| 2026-12-11 | javelin-machine hibernate, narrow, trash and Update tests on Linux (20 in CI Linux Test 0, 28 on the VM) | caught regression | a process the kernel refuses to let its own user inspect (another user's, non-dumpable, or more capable) counted as unknown and so busy, and every Linux login runs some, so nothing was ever idle; fixed by the one `uninspected` rule (other users', then `37de16a`) |
 
 ## Merge rule for flaky tests (2026-10-28)
 
