@@ -8,8 +8,9 @@ use crate::{
     Error, OpenReport, Result,
     disk::{Disk, DiskFile, Guard, RealDisk},
     format::{
-        self, BodyRef, Checkpoint, ChunkRef, FRAME_OVERHEAD, Footer, Hint, Kind, MAX_PAYLOAD,
-        StateHash,
+        self, BodyRef, Checkpoint, ChunkRef, FRAME_OVERHEAD, Kind, MAX_PAYLOAD, StateHash,
+        segment::{self, Footer},
+        sidecar::{self, Hint},
     },
     read::read_api,
     store::{self, HEADER, HINT_NAME, OpenSeg, Seg, SegState, Store, seg_name},
@@ -142,6 +143,8 @@ impl Log {
         let (store, repairs) = Store::load(disk, dir, true)?;
         report.cut = repairs.cut;
         report.set_aside = repairs.set_aside;
+        report.uploaded_beyond_tail =
+            crate::uploaded::cap_at_tail(&*store.disk, dir, store.tail())?;
         Ok((
             Self {
                 store,
@@ -165,7 +168,9 @@ impl Log {
         self.store.tail()
     }
 
-    /// The last checkpoint with capture complete.
+    /// The last checkpoint with capture complete whose flush returned: everything through it
+    /// survives power loss. A checkpoint a killed writer left unflushed counts once the next
+    /// checkpoint's flush covers it.
     pub fn checkpointed(&self) -> Position {
         self.store.checkpointed
     }
@@ -266,15 +271,24 @@ impl Log {
                         chunk.id.verify(bytes).map_err(invalid)?;
                     }
                 }
+                // A chunk the log already holds is named, not written again; it must have the
+                // length the caller declares, or the save would promise bytes it doesn't hold.
                 let held = self.guarded(|log| {
-                    let index = log.store.chunk_index()?;
-                    Ok(chunks
+                    chunks
                         .iter()
-                        .map(|chunk| index.contains_key(&chunk.id))
-                        .collect::<Vec<_>>())
+                        .map(|chunk| log.store.chunk_len(&chunk.id))
+                        .collect::<Result<Vec<_>>>()
                 })?;
+                if let Some((chunk, len)) = chunks.iter().zip(&held).find_map(|(chunk, held)| {
+                    held.filter(|&len| len != chunk.len).map(|len| (chunk, len))
+                }) {
+                    return Err(Error::Invalid(format!(
+                        "{}: chunk {} is {len} bytes in this log, not {}",
+                        save.path, chunk.id, chunk.len
+                    )));
+                }
                 let mut refs = Vec::with_capacity(chunks.len());
-                for (chunk, held) in chunks.iter().zip(held) {
+                for (chunk, held) in chunks.iter().zip(held.iter().map(Option::is_some)) {
                     if let Some(bytes) = chunk.bytes
                         && !held
                         && !new_chunks.iter().any(|(id, _)| *id == chunk.id)
@@ -322,17 +336,48 @@ impl Log {
         )?;
         self.guarded(|log| {
             log.put(&frame, Kind::Checkpoint, position, None)?;
-            // Every segment but the open one was flushed when it was sealed, and the folder
-            // when the open one was created, so one flush covers the whole log.
-            let i = log.store.segs.len() - 1;
-            log.store.file(i)?.full_flush()?;
+            log.flush_tail()?;
             log.store.last_checkpoint = position;
             if capture_complete {
                 log.store.checkpointed = position;
             }
+            // After the flush, so a hint always names a flushed checkpoint.
             log.write_hint();
             Ok(position)
         })
+    }
+
+    /// Makes every record through the tail survive power loss. Every segment but the open one
+    /// was flushed when it was sealed, so one full flush of the open one covers the log, plus,
+    /// once per segment at most, its folder entry when no flush of it is known (a killed
+    /// writer made the segment and died before flushing the folder).
+    pub(crate) fn flush_tail(&mut self) -> Result<()> {
+        let Some(i) = self.store.segs.len().checked_sub(1) else {
+            return Ok(());
+        };
+        self.store.file(i)?.full_flush()?;
+        if !self.store.entry_durable {
+            self.flush_folder(i == 0)?;
+            self.store.entry_durable = true;
+        }
+        self.store.confirm();
+        Ok(())
+    }
+
+    /// Flushes the log folder's entries, and on its first segment the folder's own entry in
+    /// its parent, since the log folder may be new.
+    fn flush_folder(&self, first_segment: bool) -> Result<()> {
+        self.store.disk.flush_dir(&self.store.dir)?;
+        if first_segment
+            && let Some(parent) = self
+                .store
+                .dir
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            self.store.disk.flush_dir(parent)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn usable(&self) -> Result<()> {
@@ -397,7 +442,7 @@ impl Log {
                 SegState::Sealed(_) => true,
                 SegState::Open(open) => {
                     let footer =
-                        format::footer_len(open.records(seg.first) + 1, open.chunk_count + 1);
+                        segment::footer_len(open.records(seg.first) + 1, open.chunk_count + 1);
                     open.end > HEADER
                         && open.end + (frame_len + footer) as u64
                             > u64::from(self.options.segment_bytes)
@@ -431,18 +476,9 @@ impl Log {
         };
         let path = self.store.dir.join(seg_name(next, part));
         let file = self.store.disk.create_new(&path)?;
-        file.write_all_at(&format::segment_header(next, part), 0)?;
-        self.store.disk.flush_dir(&self.store.dir)?;
-        if first_segment
-            && let Some(parent) = self
-                .store
-                .dir
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            // The log folder itself may be new.
-            self.store.disk.flush_dir(parent)?;
-        }
+        file.write_all_at(&segment::segment_header(next, part), 0)?;
+        self.flush_folder(first_segment)?;
+        self.store.entry_durable = true;
         self.store.segs.push(Seg {
             first: next,
             part,
@@ -454,6 +490,11 @@ impl Log {
     }
 
     fn seal(&mut self, i: usize) -> Result<()> {
+        // The footer carries flushed checkpoints only, so a recovered checkpoint no flush
+        // covered yet gets one first (once per recovery at most).
+        if self.store.unconfirmed_checkpoint != Position::ZERO {
+            self.flush_tail()?;
+        }
         self.store.ensure_prefix(i)?;
         let file = self.store.file(i)?;
         let first = self.store.segs[i].first;
@@ -470,7 +511,7 @@ impl Log {
             segment_crc: store::checksum(&*file, open.end)?,
             start: open.end,
         };
-        file.write_all_at(&format::encode_footer(&footer), open.end)?;
+        file.write_all_at(&segment::encode_footer(&footer), open.end)?;
         file.full_flush()?;
         self.store.segs[i].state = SegState::Sealed(Some(footer));
         Ok(())
@@ -505,7 +546,7 @@ impl Log {
                 .ok();
         }
         if let Some(file) = &self.hint
-            && file.write_all_at(&format::encode_hint(&hint), 0).is_err()
+            && file.write_all_at(&sidecar::encode_hint(&hint), 0).is_err()
         {
             self.hint = None;
         }

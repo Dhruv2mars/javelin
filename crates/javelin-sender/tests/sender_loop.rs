@@ -7,16 +7,17 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use common::{Machine, wait_for};
-use javelin_model::{LayerId, Position};
+use javelin_model::{ActionId, ContentId, DeviceId, LayerId, Mode, Position, RepoPath};
 use javelin_os::FileLock;
 use javelin_sender::{
-    Job, JobContext, LayerLogs, Sender, Settings, Step,
+    Batch, BatchResult, Change, Chunk, Entry, FrozenRequest, Job, JobContext, LayerLogs, Node,
+    NodeError, PublishOutcome, PublishRequest, Registered, Sender, Settings, Step,
     fake::Record,
     mock::{CallKind, Faults, Hold, HoldPoint, MockNode},
 };
@@ -354,4 +355,138 @@ fn retries_back_off_and_are_never_more_than_sixty_seconds_apart() {
         machine.logs.positions(layer).unwrap().unwrap().acknowledged,
         Position(1)
     );
+}
+
+#[test]
+fn an_offline_retry_is_not_started_at_the_idle_deadline() {
+    // Backoff never longer than a step apart: a retry is due at every step, the deadline too.
+    let machine = Machine::new();
+    let node = Arc::new(MockNode::in_memory());
+    node.set_faults(Faults {
+        unreachable: true,
+        ..Faults::default()
+    })
+    .unwrap();
+    let settings = Settings {
+        retry_job_installed: true,
+        max_backoff: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let mut sender = sender(&machine, &node, settings, Vec::new());
+    let layer = machine.layer();
+    save(&machine, layer, "a");
+    step_at(&machine, &mut sender, 2.0);
+    let mut at = 2.0;
+    let exited = loop {
+        at += 0.5;
+        if step_at(&machine, &mut sender, at) == Step::Exit {
+            break at;
+        }
+        assert!(at < 100.0, "never exited");
+    };
+    assert_eq!(exited, 32.0);
+}
+
+/// Counts the Publish calls that reach the node: sends and resolves.
+struct Counting {
+    inner: Arc<MockNode>,
+    publish_calls: AtomicUsize,
+}
+
+impl Node for Counting {
+    fn register_layer(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        layer: LayerId,
+    ) -> Result<Registered, NodeError> {
+        self.inner.register_layer(call, device, layer)
+    }
+    fn upload_batch(&self, batch: &Batch) -> Result<BatchResult, NodeError> {
+        self.inner.upload_batch(batch)
+    }
+    fn missing_chunks(
+        &self,
+        device: DeviceId,
+        ids: &[ContentId],
+    ) -> Result<Vec<ContentId>, NodeError> {
+        self.inner.missing_chunks(device, ids)
+    }
+    fn upload_chunks(
+        &self,
+        call: ActionId,
+        device: DeviceId,
+        chunks: &[Chunk],
+    ) -> Result<(), NodeError> {
+        self.inner.upload_chunks(call, device, chunks)
+    }
+    fn publish(
+        &self,
+        device: DeviceId,
+        request: &FrozenRequest,
+    ) -> Result<PublishOutcome, NodeError> {
+        self.publish_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.publish(device, request)
+    }
+    fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
+        self.publish_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.resolve(action)
+    }
+}
+
+#[test]
+fn an_unresolved_publish_is_asked_again_with_backoff_and_the_sender_still_exits() {
+    let machine = Machine::new();
+    let mock = Arc::new(MockNode::in_memory());
+    mock.set_faults(Faults {
+        hold_publishes: true,
+        ..Faults::default()
+    })
+    .unwrap();
+    let node = Arc::new(Counting {
+        inner: mock.clone(),
+        publish_calls: AtomicUsize::new(0),
+    });
+    let mut sender = Sender::new(machine.parts(node.clone()), Settings::default(), Vec::new());
+    let layer = machine.layer();
+    save(&machine, layer, "a");
+    let checkpoint = save(&machine, layer, "checkpoint");
+    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
+    let request = PublishRequest {
+        action: ActionId::generate().unwrap(),
+        layer,
+        observed_base: 0,
+        checkpoint,
+        changes: vec![Change {
+            path: RepoPath::parse("src/a.rs").unwrap(),
+            new: Some(Entry {
+                content: ContentId::of(b"a"),
+                mode: Mode::File,
+            }),
+        }],
+    };
+    machine.queue.queue_publish(&lock, &request).unwrap();
+    drop(lock);
+    // The log goes in the window, then the Publish, which the node keeps undecided.
+    step_at(&machine, &mut sender, 2.0);
+    step_at(&machine, &mut sender, 2.0);
+    assert_eq!(node.publish_calls.load(Ordering::SeqCst), 1);
+    // Looking again at once (a finished worker wakes the sender) asks nothing.
+    for _ in 0..3 {
+        let Step::Sleep(wake) = step_at(&machine, &mut sender, 2.0) else {
+            panic!("exited with a Publish unresolved")
+        };
+        assert!(wake > secs(2.0), "{wake:?}");
+    }
+    assert_eq!(node.publish_calls.load(Ordering::SeqCst), 1);
+    // Once decided, it settles, and 30 s later the sender exits.
+    mock.set_faults(Faults::default()).unwrap();
+    step_at(&machine, &mut sender, 62.0);
+    assert!(machine.queue.is_empty().unwrap());
+    assert_eq!(mock.versions().unwrap().len(), 1);
+    assert!(matches!(
+        step_at(&machine, &mut sender, 91.9),
+        Step::Sleep(_)
+    ));
+    assert_eq!(step_at(&machine, &mut sender, 92.0), Step::Exit);
 }

@@ -21,10 +21,10 @@ use javelin_os::{FileLock, ProcessRef};
 
 use crate::{
     clock::Clock,
-    drain::{PublishSent, Ready, SendError, Shared},
+    drain::{Prepared, PublishSent, SendError, Shared},
     logs::LayerLogs,
     node::{Node, Nodes},
-    queue::{ItemName, ParkReason, QueueFolder, Why},
+    queue::{ItemName, ParkReason, PublishItem, QueueFolder, Why},
     start::{Waker, wake_sender},
     sync::{backoff, jitter},
 };
@@ -157,6 +157,8 @@ pub struct Sender {
     publishing: BTreeMap<LayerId, String>,
     running: usize,
     repos: BTreeMap<String, Backoff>,
+    /// Queued Publishes the node holds undecided: each is asked again with its own backoff.
+    unresolved: BTreeMap<LayerId, Backoff>,
     next_window: Duration,
     last_reason: Duration,
     done_tx: mpsc::Sender<Done>,
@@ -179,6 +181,7 @@ impl Sender {
             publishing: BTreeMap::new(),
             running: 0,
             repos: BTreeMap::new(),
+            unresolved: BTreeMap::new(),
             done_tx,
             done_rx,
             job_errors: 0,
@@ -227,6 +230,19 @@ impl Sender {
                 result,
             } => {
                 self.publishing.remove(&layer);
+                match &result {
+                    // Undecided, or its log not yet there: never asked again at once.
+                    Ok(PublishSent::InFlight | PublishSent::Waiting) => {
+                        let state = self.unresolved.entry(layer).or_default();
+                        state.attempts += 1;
+                        state.next_at =
+                            now + backoff(state.attempts, jitter(), self.settings.max_backoff);
+                    }
+                    Ok(_) => {
+                        self.unresolved.remove(&layer);
+                    }
+                    Err(_) => {}
+                }
                 (repo, result.err())
             }
         };
@@ -298,30 +314,16 @@ impl Sender {
                     .push(item.layer);
             }
         }
-        for (repo, (node, layers)) in due {
-            if self.running >= self.settings.max_concurrent_uploads {
-                break;
-            }
-            self.spawn_upload(repo, node, layers);
-        }
+        let mut publishes: Vec<(String, Arc<dyn Node>, LayerId)> = Vec::new();
         for &layer in &items.publishes {
             if let Some(repo) = self.publishing.get(&layer) {
                 network = true;
                 reachable |= !self.repos.get(repo).is_some_and(|s| s.unreachable);
                 continue;
             }
-            let Some(item) = self.shared.queue.read_publish(layer)? else {
+            if !self.shared.queue.contains(ItemName::Publish(layer)) {
                 continue;
-            };
-            let Ok(request) = item.request.request() else {
-                let why = Why::new(
-                    ParkReason::Refused,
-                    "corrupt",
-                    "the queued Publish does not decode",
-                );
-                self.shared.queue.park(ItemName::Publish(layer), &why)?;
-                continue;
-            };
+            }
             let Some(route) = self.parts.nodes.route(layer)? else {
                 self.park_no_route(ItemName::Publish(layer))?;
                 continue;
@@ -329,15 +331,11 @@ impl Sender {
             network = true;
             let state = self.repos.get(&route.repo).copied().unwrap_or_default();
             reachable |= !state.unreachable;
-            if now < state.next_at || self.uploading.contains_key(&layer) {
+            let asked = self.unresolved.get(&layer).is_some_and(|s| now < s.next_at);
+            if now < state.next_at || asked || self.uploading.contains_key(&layer) {
                 continue;
             }
-            // Logs first: a queued Publish goes once its own log is on the node.
-            if let Ready::Now = self.shared.publish_ready(layer, request.checkpoint)?
-                && self.running < self.settings.max_concurrent_uploads
-            {
-                self.spawn_publish(route.repo, route.node, layer);
-            }
+            publishes.push((route.repo, route.node, layer));
         }
         let context = JobContext {
             paths: &self.parts.paths,
@@ -362,8 +360,35 @@ impl Sender {
             self.last_reason = now;
         }
         let exit_at = self.last_reason + self.settings.idle_exit;
+        // Past the idle deadline, a node known to be down gets no new try when the OS retry
+        // job will send it: the sender exits instead.
+        let installed = self.settings.retry_job_installed;
+        let skip = move |state: Option<&Backoff>| {
+            now >= exit_at && installed && state.is_some_and(|s| s.unreachable)
+        };
+        for (repo, (node, layers)) in due {
+            if self.running >= self.settings.max_concurrent_uploads {
+                break;
+            }
+            if !skip(self.repos.get(&repo)) {
+                self.spawn_upload(repo, node, layers);
+            }
+        }
+        for (repo, node, layer) in publishes {
+            if self.running >= self.settings.max_concurrent_uploads {
+                break;
+            }
+            if skip(self.repos.get(&repo)) {
+                continue;
+            }
+            // Logs first: a queued Publish goes once its own log is on the node, checked and
+            // frozen in one step under its save lock.
+            if let Prepared::Send { item, was_sent } = self.shared.prepare_publish(layer, None)? {
+                self.spawn_publish(repo, node, layer, item, was_sent);
+            }
+        }
         let mut wake = self.next_window.min(exit_at.max(now));
-        for state in self.repos.values() {
+        for state in self.repos.values().chain(self.unresolved.values()) {
             if state.next_at > now {
                 wake = wake.min(state.next_at);
             }
@@ -403,7 +428,7 @@ impl Sender {
             "no_route",
             "no node is known for this Layer",
         );
-        self.shared.queue.park(name, &why).map(|_| ())
+        self.shared.park(name, &why)
     }
 
     fn spawn_upload(&mut self, repo: String, node: Arc<dyn Node>, layers: Vec<LayerId>) {
@@ -415,7 +440,7 @@ impl Sender {
         let tx = self.done_tx.clone();
         let wake = self.parts.paths.wake.clone();
         std::thread::spawn(move || {
-            let result = shared.upload(&*node, &layers);
+            let result = shared.upload(&*node, &layers, None);
             let _ = tx.send(Done::Upload {
                 repo,
                 layers,
@@ -425,14 +450,21 @@ impl Sender {
         });
     }
 
-    fn spawn_publish(&mut self, repo: String, node: Arc<dyn Node>, layer: LayerId) {
+    fn spawn_publish(
+        &mut self,
+        repo: String,
+        node: Arc<dyn Node>,
+        layer: LayerId,
+        item: PublishItem,
+        was_sent: bool,
+    ) {
         self.publishing.insert(layer, repo.clone());
         self.running += 1;
         let shared = self.shared.clone();
         let tx = self.done_tx.clone();
         let wake = self.parts.paths.wake.clone();
         std::thread::spawn(move || {
-            let result = shared.publish(&*node, layer);
+            let result = shared.publish(&*node, layer, &item, was_sent);
             let _ = tx.send(Done::Publish {
                 repo,
                 layer,
@@ -488,7 +520,6 @@ pub fn run_sender(parts: Parts, settings: Settings, jobs: Vec<Box<dyn Job>>) -> 
                     sender.last_reason = clock.now();
                     continue;
                 }
-                drop(waker);
                 return Ok(RunEnd::Exited);
             }
         }

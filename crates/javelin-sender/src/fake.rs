@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     logs::{LayerLogs, LogPositions},
-    node::{CheckpointMark, Frame},
+    node::Frame,
     queue::QueueFolder,
 };
 
@@ -345,19 +345,6 @@ impl LayerLogs for FolderLogs {
         Ok(bytes)
     }
 
-    fn checkpoints(&self, layer: LayerId) -> io::Result<Vec<CheckpointMark>> {
-        Ok(self
-            .all_frames(layer)?
-            .into_iter()
-            .filter_map(|frame| {
-                frame.checkpoint.map(|state| CheckpointMark {
-                    position: frame.position,
-                    state,
-                })
-            })
-            .collect())
-    }
-
     fn record_acknowledged(&self, layer: LayerId, through: Position) -> io::Result<()> {
         {
             let _lock = FileLock::acquire(&self.dir(layer).join("acked.lock"))?;
@@ -429,13 +416,7 @@ mod tests {
             frames.iter().map(|f| f.position.get()).collect::<Vec<_>>(),
             [1, 2, 3]
         );
-        assert_eq!(
-            logs.checkpoints(layer).unwrap(),
-            [CheckpointMark {
-                position: Position(2),
-                state
-            }]
-        );
+        assert_eq!(frames[1].checkpoint, Some(state));
         // Byte limits: at least one frame, then whole frames that fit.
         let one = logs.read_frames(layer, Position::ZERO, 1).unwrap();
         assert_eq!(one.len(), 1);

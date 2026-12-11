@@ -9,14 +9,27 @@ use crate::{Error, Result};
 pub const MAX_PATH: usize = 4096;
 pub const MAX_DEPTH: usize = 256;
 
-/// One path component: a file or folder name inside its parent. `.javelin` is Javelin's own
-/// control name in any letter case, so no tracked path may use it.
+/// One path component: a file or folder name inside its parent.
+///
+/// `.javelin` is Javelin's own control name, so no tracked path may use it or any name a
+/// supported filesystem resolves to it: another letter case, trailing dots or spaces (Windows
+/// drops them), or its NTFS short name.
+///
+/// A name one platform cannot hold (a Windows device name such as `aux.c`, two names that
+/// differ only in case) is still a valid repository path: other platforms track such files.
+/// The platform that cannot write it holds the path when it materializes the Layer.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && !name.eq_ignore_ascii_case(".javelin")
+        && !is_control_name(name)
         && !name.contains(['\\', ':', '\0', '/'])
+}
+
+fn is_control_name(name: &str) -> bool {
+    name.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".javelin")
+        || name.eq_ignore_ascii_case("javeli~1")
 }
 
 /// A path inside a repo: `/`-separated, relative, never empty, no `.` or `..`. Ordering is
@@ -147,6 +160,10 @@ mod tests {
             "a b/c",
             "dist/x.pem",
             "ünï/çødé",
+            ".javelinignore",
+            "x.javelin",
+            "aux.c",
+            "...",
         ] {
             assert_eq!(RepoPath::parse(good).unwrap().as_str(), good);
         }
@@ -164,6 +181,10 @@ mod tests {
             "a\0b",
             ".javelin/x",
             "x/.JAVELIN",
+            ".javelin./x",
+            ".javelin /x",
+            ".Javelin. ./x",
+            "JAVELI~1/x",
         ] {
             assert!(RepoPath::parse(bad).is_err(), "{bad:?}");
         }

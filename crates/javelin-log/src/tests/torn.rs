@@ -3,7 +3,10 @@ use javelin_model::Position;
 use super::*;
 use crate::{
     Error, Kind,
-    format::{self, SEGMENT_HEADER},
+    format::{
+        self,
+        segment::{self, SEGMENT_HEADER},
+    },
     store::{CUT_DIR, HINT_NAME, seg_name},
 };
 
@@ -50,10 +53,28 @@ fn a_torn_tail_is_cut_at_the_last_whole_record_for_every_cut_offset() {
     let hint = clean.read_file(&dir().join(HINT_NAME)).unwrap();
     let frames = frames(&full);
     assert_eq!(frames.iter().filter(|f| f.2 == Kind::Chunk).count(), 3);
-    for len in 0..=full.len() {
+    // The hint names the last checkpoint, flushed: bytes through it can't be a torn tail.
+    let flushed_end = frames
+        .iter()
+        .filter(|f| f.2 == Kind::Checkpoint)
+        .map(|f| f.1)
+        .max()
+        .unwrap();
+    for (len, with_hint) in (0..=full.len()).flat_map(|len| [(len, false), (len, true)]) {
         let sim = Sim::new();
         sim.put_file(&first_segment(), &full[..len]);
-        sim.put_file(&dir().join(HINT_NAME), &hint);
+        if with_hint {
+            sim.put_file(&dir().join(HINT_NAME), &hint);
+        }
+        if with_hint && len < flushed_end {
+            let before = sim.snapshot();
+            assert!(
+                matches!(try_open(&sim, Options::default()), Err(Error::Corrupt(_))),
+                "cut at {len}"
+            );
+            assert_eq!(sim.snapshot(), before, "cut at {len}");
+            continue;
+        }
         let expected = frames
             .iter()
             .filter(|f| f.2.is_record() && f.1 <= len)
@@ -181,7 +202,7 @@ fn a_damaged_footer_is_reported_and_never_cut() {
     // The offsets table of an early segment: open never reads it, a read does.
     let early = segments[0].clone();
     let mut bad = sim.read_file(&early).unwrap();
-    let at = bad.len() - format::TRAILER - 12;
+    let at = bad.len() - segment::TRAILER - 12;
     bad[at] ^= 1;
     sim.put_file(&early, &bad);
     let (mut log, report) = open(&sim, small());
@@ -210,7 +231,7 @@ fn a_last_segment_whose_header_never_landed_is_set_aside() {
     let (sim, records) = segmented();
     let tail = records.last().unwrap().0;
     let next = dir().join(seg_name(tail.next(), 0));
-    let header = format::segment_header(tail.next(), 0);
+    let header = segment::segment_header(tail.next(), 0);
     sim.put_file(&next, &header[..10]);
     let (mut log, report) = open(&sim, small());
     assert_eq!(report.set_aside, std::slice::from_ref(&next));
@@ -261,4 +282,81 @@ fn a_sealed_last_segment_is_checked_whole_and_scanned_when_its_seal_is_torn() {
     assert_eq!(all(&mut log), records[..sealed_tail.get() as usize]);
     assert_eq!(save(&mut log, "next", b"x").unwrap(), sealed_tail.next());
     assert!(log.verify().unwrap().is_clean());
+}
+
+#[test]
+fn a_damaged_header_on_a_populated_last_segment_is_corruption() {
+    let (sim, records) = segmented();
+    let last = segment_files(&sim).pop().unwrap();
+    let original = sim.read_file(&last).unwrap();
+    assert!(frames(&original).iter().any(|f| f.2.is_record()));
+    sim.remove_file(&dir().join(HINT_NAME));
+    let mut bad = original.clone();
+    bad[3] ^= 1;
+    sim.put_file(&last, &bad);
+    let before = sim.snapshot();
+    assert!(matches!(try_open(&sim, small()), Err(Error::Corrupt(_))));
+    assert!(matches!(
+        crate::LogReader::open_on(sim.disk(), &dir()),
+        Err(Error::Corrupt(_))
+    ));
+    assert_eq!(sim.snapshot(), before, "nothing is set aside");
+    sim.put_file(&last, &original);
+    let (mut log, _) = open(&sim, small());
+    assert_eq!(all(&mut log), records);
+}
+
+/// Rewrites the footer of the segment before the open one, with a valid checksum.
+fn forge_previous_footer(sim: &Sim, change: impl FnOnce(&mut segment::Footer)) {
+    let segments = segment_files(sim);
+    let previous = segments[segments.len() - 2].clone();
+    let bytes = sim.read_file(&previous).unwrap();
+    let file = sim.disk().open(&previous, false).unwrap();
+    let mut footer = crate::store::read_footer(&*file, bytes.len() as u64)
+        .unwrap()
+        .unwrap();
+    change(&mut footer);
+    let mut forged = bytes[..footer.start as usize].to_vec();
+    forged.extend_from_slice(&segment::encode_footer(&footer));
+    sim.put_file(&previous, &forged);
+}
+
+#[test]
+fn the_previous_segments_footer_is_checked_before_open_trusts_it() {
+    let (sim, records) = segmented();
+    let tail = records.last().unwrap().0;
+    let segments = segment_files(&sim);
+    let previous = segments[segments.len() - 2].clone();
+    let original = sim.read_file(&previous).unwrap();
+    sim.remove_file(&dir().join(HINT_NAME));
+
+    // A flipped bit in the footer's summary (its last complete checkpoint).
+    let (_, body_len, _) = segment::parse_trailer(
+        &original[original.len() - segment::TRAILER..],
+        original.len() as u64,
+    )
+    .unwrap();
+    let mut bad = original.clone();
+    bad[original.len() - segment::TRAILER - body_len + 24 + 7] ^= 0x40;
+    sim.put_file(&previous, &bad);
+    let opened = try_open(&sim, small()).map(|(log, _)| log.checkpointed());
+    assert!(matches!(opened, Err(Error::Corrupt(_))), "{opened:?}");
+
+    // A footer whose checksum holds but whose checkpoints lie past its records.
+    for forge in [
+        (|f: &mut segment::Footer| f.last_complete = Position(f.last.get() + 3)) as fn(&mut _),
+        |f: &mut segment::Footer| f.last_checkpoint = Position(f.last.get() + 1),
+        |f: &mut segment::Footer| {
+            f.last_complete = f.last;
+            f.last_checkpoint = Position(f.last.get() - 1);
+        },
+    ] {
+        sim.put_file(&previous, &original);
+        forge_previous_footer(&sim, forge);
+        let opened = try_open(&sim, small()).map(|(log, _)| log.checkpointed());
+        assert!(matches!(opened, Err(Error::Corrupt(_))), "{opened:?}");
+    }
+    sim.put_file(&previous, &original);
+    let (log, _) = open(&sim, small());
+    assert!(log.checkpointed() <= tail);
 }
