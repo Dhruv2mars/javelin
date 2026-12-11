@@ -9,12 +9,14 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use javelin_log::{Body, LogReader, Record, decode_frame, set_uploaded, uploaded};
+use javelin_log::{
+    Body, LogReader, Record, decode_frame, reconcile_uploaded, set_uploaded, uploaded,
+};
 use javelin_machine::{LayerPaths, Layout};
 use javelin_model::{ContentId, LayerId, Position};
-use javelin_sender::{Frame, LayerLogs, LogPositions};
+use javelin_sender::{Frame, LayerLogs, LogPositions, PublishRequest, Settled};
 
-use crate::error::log_io;
+use crate::{error::log_io, recover};
 
 /// Every Layer log under one machine root.
 pub struct MachineLogs {
@@ -73,6 +75,11 @@ impl MachineLogs {
             }
         }
         Ok(None)
+    }
+
+    /// The Layer's control folder, or `None` once the Layer is gone.
+    pub(crate) fn control_dir(&self, layer: LayerId) -> io::Result<Option<PathBuf>> {
+        Ok(self.find(layer)?.map(|paths| paths.control_dir()))
     }
 
     /// Runs `f` on the Layer's reader, refreshed. `None` when the Layer is gone or has no
@@ -233,6 +240,41 @@ impl LayerLogs for MachineLogs {
         }
         set_uploaded(&dir, through).map_err(log_io)?;
         Ok(())
+    }
+
+    fn resend_pending(&self, layer: LayerId) -> io::Result<bool> {
+        Ok(self
+            .find(layer)?
+            .is_some_and(|paths| recover::resend_marked(&paths)))
+    }
+
+    fn keep_dropped(&self, layer: LayerId, frames: &[Frame]) -> io::Result<()> {
+        let Some(paths) = self.find(layer)? else {
+            return Ok(());
+        };
+        recover::keep_node_tail(&paths, frames)
+    }
+
+    fn rebased(&self, layer: LayerId, through: Position) -> io::Result<()> {
+        let Some(paths) = self.find(layer)? else {
+            return Ok(());
+        };
+        if paths.log_dir().is_dir() {
+            reconcile_uploaded(paths.log_dir(), through).map_err(log_io)?;
+        }
+        recover::clear_resend(&paths)
+    }
+
+    fn publish_settled(
+        &self,
+        layer: LayerId,
+        request: &PublishRequest,
+        settled: &Settled,
+    ) -> io::Result<()> {
+        let Some(paths) = self.find(layer)? else {
+            return Ok(());
+        };
+        crate::publish::record_settled(&paths.control_dir(), request, settled)
     }
 
     fn save_lock(&self, layer: LayerId) -> PathBuf {

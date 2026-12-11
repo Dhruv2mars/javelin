@@ -22,8 +22,9 @@ use javelin_machine::{
     scope::{self, ScopeTarget},
     trash::{DrainEvent, DrainOptions, DrainReport, ItemKind, NoLoad, Trash},
 };
-use javelin_model::{ErrorCode, LayerId, RepoPath};
-use javelin_sender::{QueueFolder, SenderPaths};
+use javelin_model::{DeviceId, ErrorCode, LayerId, RepoPath};
+use javelin_sender::{Nodes, QueueFolder, SenderPaths};
+use std::sync::Arc;
 
 use crate::{
     Error, Result, base::MappedBase, kill, pressure::RuntimePressure, rebuild, sink::LogSink,
@@ -59,6 +60,9 @@ pub struct Runtime {
     pub(crate) wake: PathBuf,
     pub(crate) settings: Settings,
     pub(crate) rules: hibernate::Rules,
+    /// The node routes and this device, for unclean-start recovery's log step; without them
+    /// the local log wins and the Layer waits for an offline-suffix resend.
+    pub(crate) nodes: Option<(Arc<dyn Nodes>, DeviceId)>,
 }
 
 /// One Layer, loaded for an operation.
@@ -102,6 +106,7 @@ impl Runtime {
             wake: paths.wake,
             settings: Settings::default(),
             rules: hibernate::Rules::default(),
+            nodes: None,
         })
     }
 
@@ -109,6 +114,13 @@ impl Runtime {
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.rules.warm_folders = settings.warm.iter().cloned().collect();
         self.settings = settings;
+        self
+    }
+
+    /// Lets unclean-start recovery ask the node about each Layer's log (vcs.md section 10,
+    /// "If the node is reachable at restart").
+    pub fn with_nodes(mut self, nodes: Arc<dyn Nodes>, device: DeviceId) -> Self {
+        self.nodes = Some((nodes, device));
         self
     }
 
@@ -178,9 +190,15 @@ impl Runtime {
         let mut pressure = self.pressure(Some(*id));
         self.repo.recover(&mut pressure)?;
         let paths = self.paths(id);
+        // Unclean start (the machine restarted while this Layer was open): the log first,
+        // before anything reads or writes it.
+        let unclean = crate::recover::unclean(&paths)?;
+        if unclean {
+            self.recover_unclean_log(&paths)?;
+        }
         let mut record = self.repo.layer(id)?;
         let mut handed_back = Vec::new();
-        if needs_recovery(&paths, &record) {
+        if unclean || needs_recovery(&paths, &record) {
             let lock = SaveLock::acquire(&paths.control_dir())?;
             if let Some(recovered) = hibernate::recover_held(&paths, lock.file_lock(), &self.trash)?
             {
@@ -199,6 +217,14 @@ impl Runtime {
         };
         if !handed_back.is_empty() {
             self.save_handed_back(&ctx, &handed_back)?;
+        }
+        if unclean {
+            self.finish_unclean(&ctx)?;
+        } else if ctx.record.state == LayerState::Live
+            && ctx.paths.folder.is_dir()
+            && !ctx.paths.folder.join(hibernate::MARKER).exists()
+        {
+            crate::recover::mark_open(&ctx.paths)?;
         }
         Ok(ctx)
     }
@@ -278,6 +304,8 @@ impl Runtime {
         budget.uncharge(&layer_key(&paths.layer))?;
         record.state = LayerState::Hibernated;
         record.write(&paths.record())?;
+        // A stub holds nothing the log doesn't: a clean close.
+        crate::recover::clear_open(paths)?;
         Ok(())
     }
 
@@ -398,7 +426,7 @@ impl Runtime {
         }
     }
 
-    fn capture_hook(&self, ctx: &Ctx, files: &[PathBuf]) -> Result<Hook> {
+    pub(crate) fn capture_hook(&self, ctx: &Ctx, files: &[PathBuf]) -> Result<Hook> {
         let base = self.base(ctx)?;
         let scope = &ctx.record.scope;
         let in_scope = |path: &RepoPath| scope.in_scope(path);

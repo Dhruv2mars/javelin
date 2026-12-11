@@ -14,8 +14,13 @@
 //! - [`MappedBase`]: capture's base index over the machine's mapped one.
 //! - [`RuntimePressure`]: the pressure order's runtime steps.
 //!
-//! Publish, unclean-start recovery and the command line build on this; none is here. The node
-//! stays behind the sender's `Node` trait.
+//! - Publish from a Layer ([`Runtime::queue_publish`], [`Runtime::publish`]): the client's
+//!   pre-send checks, the change list, the frozen request through the sender's queue.
+//! - Unclean-start recovery ([`recover_machine`], and every [`Runtime`] operation's first
+//!   step): logs, queue, frozen Publishes, records and intents, folders, pending file, trash.
+//!
+//! The command line builds on this and is not here. The node stays behind the sender's `Node`
+//! trait.
 
 mod base;
 mod error;
@@ -23,7 +28,10 @@ mod kill;
 mod logs;
 mod ops;
 mod pressure;
+mod publish;
+mod published;
 pub mod rebuild;
+pub mod recover;
 mod runtime;
 mod sink;
 mod status;
@@ -39,6 +47,15 @@ pub use error::{Error, Result};
 pub use logs::{MachineLogs, frame_of};
 pub use ops::{Hibernation, Narrowed, Reopen};
 pub use pressure::RuntimePressure;
+pub use publish::{
+    LastPublished, MachinePublish, Outstanding, Publication, PublishOptions, PublishStatus,
+    Snapshot,
+};
+pub use published::PublishedVersion;
+pub use recover::{
+    Case, KeptRecord, LayerRecovery, MachineRecovery, RestoredPath, recover_machine,
+    recovered_this_boot,
+};
 pub use runtime::{Runtime, item_key, sender_paths, stash_key};
 pub use sink::LogSink;
 pub use status::{BudgetStatus, HeldPath, QueueStatus, Shape, Status, TrashStatus};

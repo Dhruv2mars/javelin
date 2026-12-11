@@ -15,6 +15,17 @@ pub enum Error {
     /// The Layer can't do this in its current shape (hibernated, lazy, recovering).
     #[error("{detail}")]
     Refused { code: ErrorCode, detail: String },
+    /// A Publish the client's checks refused before any snapshot was taken, naming the paths
+    /// (held paths, paths still being written, a conflict's list).
+    #[error("{code}: {detail}")]
+    Blocked {
+        code: ErrorCode,
+        detail: String,
+        paths: Vec<javelin_model::RepoPath>,
+    },
+    /// The queue refused (`publish_in_flight`, a conflict to settle first, a damaged item).
+    #[error(transparent)]
+    Sender(javelin_sender::Error),
 }
 
 impl Error {
@@ -28,7 +39,8 @@ impl Error {
             Self::Machine(error) => error.code(),
             Self::Capture(error) => error.code(),
             Self::Log(error) => error.code(),
-            Self::Refused { code, .. } => *code,
+            Self::Refused { code, .. } | Self::Blocked { code, .. } => *code,
+            Self::Sender(error) => error.code(),
         }
     }
 
