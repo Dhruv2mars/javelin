@@ -758,3 +758,400 @@ mod tests {
         assert!(shared.queue.is_empty().unwrap());
     }
 }
+
+/// A power-loss model of the frozen request (vcs.md section 9, "The frozen request"; section
+/// 13, "Crash and recovery"). Each scenario runs the real queue and drain with every step that
+/// decides what survives a power cut traced: `write_atomic` (durable or not), rename, remove,
+/// folder flush, and the request reaching the node. Then, at every cut of the trace, every
+/// disk the cut could leave is checked: a durable write survives; anything else (a rename, a
+/// remove, a non-durable write's name) may or may not, until its folder is flushed; and a
+/// non-durable write's bytes may be lost (torn) for good. On every such disk, a request the
+/// node has seen is still resolvable: the queue (or the unsendable folder) holds exactly that
+/// frozen request with its sent mark, or its answer is recorded. And no disk holds a different
+/// request under an action the node has seen, so no restart can send one.
+#[cfg(test)]
+mod power_loss {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+    };
+
+    use javelin_model::{ContentId, Mode, RepoPath};
+
+    use super::*;
+    use crate::{
+        fake::{FolderLogs, Record},
+        mock::{Faults, MockNode},
+        node::{Change, Entry, PublishRequest},
+        queue::{
+            probe::{self, Op},
+            read_item,
+        },
+    };
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum Val {
+        Bytes(Vec<u8>),
+        Torn,
+        Gone,
+    }
+
+    type Disk = BTreeMap<PathBuf, Val>;
+
+    fn parent(path: &Path) -> PathBuf {
+        path.parent().unwrap().to_path_buf()
+    }
+
+    fn apply(disk: &mut Disk, op: &Op, durable_bytes: bool) {
+        match op {
+            Op::Write { path, bytes, .. } => {
+                let value = if durable_bytes {
+                    Val::Bytes(bytes.clone())
+                } else {
+                    Val::Torn
+                };
+                disk.insert(path.clone(), value);
+            }
+            Op::Remove { path } => {
+                disk.insert(path.clone(), Val::Gone);
+            }
+            Op::Rename { from, to } => {
+                let value = disk.insert(from.clone(), Val::Gone).unwrap_or(Val::Gone);
+                disk.insert(to.clone(), value);
+            }
+            Op::Flush { .. } | Op::Received { .. } => {}
+        }
+    }
+
+    /// Not yet durable: the op and the folders whose flush it still waits for.
+    struct Pending {
+        op: Op,
+        waits: Vec<PathBuf>,
+    }
+
+    /// The disk every power cut after `ops` could leave, and the requests the node has seen.
+    fn disks_at(ops: &[Op]) -> (Vec<Disk>, Vec<Vec<u8>>) {
+        let mut durable = Disk::new();
+        let mut pending: Vec<Pending> = Vec::new();
+        let mut received = Vec::new();
+        let settle = |durable: &mut Disk, pending: &mut Vec<Pending>, dir: &Path| {
+            for item in pending.iter_mut() {
+                item.waits.retain(|waiting| waiting != dir);
+            }
+            // Settled in order; one still waiting holds back none after it on other names.
+            let (done, rest): (Vec<_>, Vec<_>) =
+                pending.drain(..).partition(|item| item.waits.is_empty());
+            for item in done {
+                apply(durable, &item.op, false);
+            }
+            *pending = rest;
+        };
+        for op in ops {
+            match op {
+                Op::Write {
+                    path,
+                    durable: true,
+                    ..
+                } => {
+                    settle(&mut durable, &mut pending, &parent(path));
+                    apply(&mut durable, op, true);
+                }
+                Op::Write { path, .. } | Op::Remove { path } => pending.push(Pending {
+                    op: op.clone(),
+                    waits: vec![parent(path)],
+                }),
+                Op::Rename { from, to } => {
+                    let mut waits = vec![parent(from)];
+                    if parent(to) != parent(from) {
+                        waits.push(parent(to));
+                    }
+                    pending.push(Pending {
+                        op: op.clone(),
+                        waits,
+                    });
+                }
+                Op::Flush { dir } => settle(&mut durable, &mut pending, dir),
+                Op::Received { bytes } => received.push(bytes.clone()),
+            }
+        }
+        assert!(pending.len() <= 12, "too many unflushed steps to enumerate");
+        let mut disks = Vec::new();
+        for mask in 0u32..(1 << pending.len()) {
+            let mut disk = durable.clone();
+            for (i, item) in pending.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    apply(&mut disk, &item.op, false);
+                }
+            }
+            disks.push(disk);
+        }
+        (disks, received)
+    }
+
+    fn item_on(disk: &Disk, path: &Path, scratch: &Path) -> Result<Option<PublishItem>, ()> {
+        match disk.get(path) {
+            None | Some(Val::Gone) => Ok(None),
+            Some(Val::Torn) => Err(()),
+            Some(Val::Bytes(bytes)) => {
+                std::fs::write(scratch, bytes).unwrap();
+                read_item(scratch).map_err(|_| ())
+            }
+        }
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        shared: Shared,
+        logs: Arc<FolderLogs>,
+        node: MockNode,
+        layer: LayerId,
+        content: ContentId,
+        scratch: PathBuf,
+    }
+
+    fn world() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = Arc::new(FolderLogs::new(dir.path().join("logs")).unwrap());
+        let queue = QueueFolder::new(dir.path().join("queue"), dir.path().join("unsendable"));
+        let layer = LayerId::generate().unwrap();
+        logs.create(layer).unwrap();
+        logs.save(&queue, layer, &Record::payload(b"checkpoint"))
+            .unwrap();
+        let device = DeviceId::generate().unwrap();
+        let shared = Shared::new(queue, logs.clone(), device, 1 << 20);
+        let node = MockNode::in_memory();
+        node.register_layer(ActionId::generate().unwrap(), device, layer)
+            .unwrap();
+        assert!(shared.upload(&node, &[layer], None).unwrap());
+        let content = ContentId::of(b"new");
+        node.hold_contents(&[content]).unwrap();
+        World {
+            scratch: dir.path().join("scratch"),
+            _dir: dir,
+            shared,
+            logs,
+            node,
+            layer,
+            content,
+        }
+    }
+
+    impl World {
+        fn request(&self, path: &str) -> PublishRequest {
+            PublishRequest {
+                action: ActionId::generate().unwrap(),
+                layer: self.layer,
+                observed_base: 0,
+                checkpoint: Position(1),
+                changes: vec![Change {
+                    path: RepoPath::parse(path).unwrap(),
+                    new: Some(Entry {
+                        content: self.content,
+                        mode: Mode::File,
+                    }),
+                }],
+            }
+        }
+
+        fn queue(&self, request: &PublishRequest) {
+            let lock = FileLock::acquire(&self.logs.save_lock(self.layer)).unwrap();
+            self.shared.queue.queue_publish(&lock, request).unwrap();
+        }
+
+        /// One drain pass over the Publish; what the node said, or the error.
+        fn send(&self) -> Option<Result<PublishSent, SendError>> {
+            match self.shared.prepare_publish(self.layer, None).unwrap() {
+                Prepared::Send { item, was_sent, .. } => {
+                    Some(self.shared.publish(&self.node, self.layer, &item, was_sent))
+                }
+                _ => None,
+            }
+        }
+
+        /// Checks every cut of `ops`; returns how many disks were checked.
+        fn check(&self, ops: &[Op]) -> Result<usize, String> {
+            let queued = self.shared.queue.item(ItemName::Publish(self.layer));
+            let parked = self.shared.queue.parked_path(ItemName::Publish(self.layer));
+            let answers =
+                |action: ActionId| self.logs.root().join("answers").join(action.to_string());
+            let mut checked = 0;
+            for cut in 0..=ops.len() {
+                let (disks, received) = disks_at(&ops[..cut]);
+                let seen: Vec<PublishRequest> = received
+                    .iter()
+                    .map(|bytes| serde_json::from_slice(bytes).unwrap())
+                    .collect();
+                for disk in disks {
+                    checked += 1;
+                    let here = |path: &Path| item_on(&disk, path, &self.scratch);
+                    let items = [here(&queued), here(&parked)];
+                    for (bytes, request) in received.iter().zip(&seen) {
+                        let answered =
+                            matches!(disk.get(&answers(request.action)), Some(Val::Bytes(_)));
+                        let held = items.iter().any(|item| {
+                            matches!(item, Ok(Some(item)) if item.sent && &item.request.bytes == bytes)
+                        });
+                        if !answered && !held {
+                            return Err(format!(
+                                "cut {cut}: the node has {} but this disk can neither resolve nor replay it: {disk:?}",
+                                request.action
+                            ));
+                        }
+                    }
+                    for item in items.iter().flatten().flatten() {
+                        let request = item.request.request().unwrap();
+                        for (bytes, other) in received.iter().zip(&seen) {
+                            if other.action == request.action && &item.request.bytes != bytes {
+                                return Err(format!(
+                                    "cut {cut}: a different request under {}, which the node has seen",
+                                    request.action
+                                ));
+                            }
+                            if other.action == request.action && !item.sent {
+                                return Err(format!(
+                                    "cut {cut}: {} reached the node but its item has no sent mark",
+                                    request.action
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(checked)
+        }
+    }
+
+    fn traced(world: &World, run: impl FnOnce(&World)) -> Vec<Op> {
+        probe::start_trace();
+        run(world);
+        probe::take_trace()
+    }
+
+    fn assert_safe(world: &World, ops: &[Op], scenario: &str) {
+        assert!(
+            ops.iter().any(|op| matches!(op, Op::Received { .. })),
+            "{scenario}: nothing reached the node"
+        );
+        let checked = world
+            .check(ops)
+            .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+        assert!(checked > ops.len(), "{scenario}");
+    }
+
+    #[test]
+    fn a_frozen_request_survives_a_power_loss_at_every_step_when_accepted() {
+        let world = world();
+        let ops = traced(&world, |w| {
+            w.queue(&w.request("a.txt"));
+            assert!(matches!(w.send(), Some(Ok(PublishSent::Published))));
+        });
+        assert_safe(&world, &ops, "accepted");
+    }
+
+    #[test]
+    fn a_frozen_request_survives_a_power_loss_at_every_step_when_refused_or_parked() {
+        let world = world();
+        world
+            .node
+            .set_faults(Faults {
+                refuse_publishes: Some("path_collision".into()),
+                ..Faults::default()
+            })
+            .unwrap();
+        let ops = traced(&world, |w| {
+            w.queue(&w.request("a.txt"));
+            assert!(matches!(w.send(), Some(Ok(PublishSent::Refused))));
+        });
+        assert_safe(&world, &ops, "refused");
+    }
+
+    #[test]
+    fn a_frozen_request_survives_a_power_loss_when_its_answer_is_lost_or_undecided() {
+        let world = world();
+        world
+            .node
+            .set_faults(Faults {
+                lose_publish_acks: 1,
+                ..Faults::default()
+            })
+            .unwrap();
+        let ops = traced(&world, |w| {
+            let request = w.request("a.txt");
+            w.queue(&request);
+            // The node applied it; the answer never came back.
+            assert!(matches!(w.send(), Some(Err(_))));
+            w.node
+                .set_faults(Faults {
+                    hold_publishes: true,
+                    ..Faults::default()
+                })
+                .unwrap();
+            // Asked again by action ID: still undecided, nothing replaced.
+            let again = w.request("b.txt");
+            let lock = FileLock::acquire(&w.logs.save_lock(w.layer)).unwrap();
+            assert!(w.shared.queue.queue_publish(&lock, &again).is_err());
+            drop(lock);
+            w.node.set_faults(Faults::default()).unwrap();
+            assert!(matches!(w.send(), Some(Ok(PublishSent::Published))));
+        });
+        assert_safe(&world, &ops, "lost answer");
+        assert_eq!(world.node.received_publishes().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unsent_request_replaced_offline_survives_a_power_loss_at_every_step() {
+        let world = world();
+        world
+            .node
+            .set_faults(Faults {
+                unreachable: true,
+                ..Faults::default()
+            })
+            .unwrap();
+        let ops = traced(&world, |w| {
+            w.queue(&w.request("a.txt"));
+            w.queue(&w.request("b.txt"));
+            // Offline, the first send freezes it; nothing arrives.
+            assert!(matches!(w.send(), Some(Err(_))));
+            w.node.set_faults(Faults::default()).unwrap();
+            assert!(matches!(w.send(), Some(Ok(PublishSent::Published))));
+        });
+        assert_safe(&world, &ops, "replaced offline");
+        let sent: PublishRequest =
+            serde_json::from_slice(&world.node.received_publishes().unwrap()[0]).unwrap();
+        assert_eq!(sent.changes[0].path.as_str(), "b.txt");
+    }
+
+    /// The model is not vacuous: the same accepted run with its sent mark written without a
+    /// flush, or its item removed before the answer is recorded, fails it.
+    #[test]
+    fn the_model_catches_a_send_before_the_mark_is_durable_and_a_remove_before_the_answer() {
+        let world = world();
+        let ops = traced(&world, |w| {
+            w.queue(&w.request("a.txt"));
+            assert!(matches!(w.send(), Some(Ok(PublishSent::Published))));
+        });
+        let queued = world.shared.queue.item(ItemName::Publish(world.layer));
+        let weakened: Vec<Op> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Write { path, bytes, .. } if *path == queued => Op::Write {
+                    path: path.clone(),
+                    bytes: bytes.clone(),
+                    durable: false,
+                },
+                other => other.clone(),
+            })
+            .collect();
+        assert!(world.check(&weakened).is_err());
+        let mut early: Vec<Op> = ops
+            .iter()
+            .filter(|op| !matches!(op, Op::Write { path, .. } if path.starts_with(world.logs.root().join("answers"))))
+            .cloned()
+            .collect();
+        early.push(Op::Flush {
+            dir: parent(&queued),
+        });
+        assert!(world.check(&early).is_err());
+    }
+}

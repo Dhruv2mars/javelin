@@ -323,6 +323,10 @@ impl MockNode {
                 let arrived = receipt.is_some() && !state.faults.unreachable;
                 if let Some(bytes) = receipt.filter(|_| arrived) {
                     state.received_publishes.push(Bytes(bytes.to_vec()));
+                    #[cfg(test)]
+                    crate::queue::probe::record(crate::queue::probe::Op::Received {
+                        bytes: bytes.to_vec(),
+                    });
                 }
                 ((state.faults.clone(), hold), fires || arrived)
             })

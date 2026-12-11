@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     logs::{LayerLogs, LogPositions},
-    node::Frame,
+    node::{Frame, PublishRequest, Settled},
     queue::QueueFolder,
 };
 
@@ -369,6 +369,36 @@ impl LayerLogs for FolderLogs {
 
     fn save_lock(&self, layer: LayerId) -> PathBuf {
         self.dir(layer).join("save.lock")
+    }
+
+    /// Kept durably under `answers/<action>`, as the real runtime records its versions.
+    fn publish_settled(
+        &self,
+        _layer: LayerId,
+        request: &PublishRequest,
+        settled: &Settled,
+    ) -> io::Result<()> {
+        let dir = self.root.join("answers");
+        fs::create_dir_all(&dir)?;
+        let bytes = serde_json::to_vec(settled).map_err(io::Error::other)?;
+        crate::queue::write_atomic(&dir.join(request.action.to_string()), &bytes, true)
+    }
+}
+
+impl FolderLogs {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The answer recorded for an action, if any.
+    pub fn answer(&self, action: javelin_model::ActionId) -> io::Result<Option<Settled>> {
+        match fs::read(self.root.join("answers").join(action.to_string())) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 use javelin_model::{ActionId, ContentId, LayerId, Position, RepoPath};
-use javelin_os::{FileLock, ProcessRef, write_atomic};
+use javelin_os::{FileLock, ProcessRef};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -165,11 +165,11 @@ impl QueueFolder {
         &self.unsendable
     }
 
-    fn item(&self, name: ItemName) -> PathBuf {
+    pub(crate) fn item(&self, name: ItemName) -> PathBuf {
         self.queue.join(name.file_name())
     }
 
-    fn parked_path(&self, name: ItemName) -> PathBuf {
+    pub(crate) fn parked_path(&self, name: ItemName) -> PathBuf {
         self.unsendable.join(name.file_name())
     }
 
@@ -408,7 +408,7 @@ impl QueueFolder {
         create_durable_dir(&self.unsendable)?;
         let text = serde_json::to_vec(why).map_err(io::Error::other)?;
         write_atomic(&self.why_path(name), &text, false)?;
-        match fs::rename(self.item(name), self.parked_path(name)) {
+        match rename(self.item(name), self.parked_path(name)) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if !self.parked_path(name).exists() {
@@ -499,7 +499,7 @@ impl QueueFolder {
 
     fn move_back(&self, name: ItemName) -> io::Result<()> {
         self.create_queue_dir()?;
-        match fs::rename(self.parked_path(name), self.item(name)) {
+        match rename(self.parked_path(name), self.item(name)) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -564,6 +564,52 @@ pub(crate) mod probe {
     pub(crate) fn take_flushed() -> Vec<PathBuf> {
         FLUSHED.with(|list| std::mem::take(&mut *list.borrow_mut()))
     }
+
+    /// One step that decides what survives a power loss, or a request reaching the node.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) enum Op {
+        /// `write_atomic`: durable on return when `durable`; otherwise its name may reach
+        /// the disk before its bytes do.
+        Write {
+            path: PathBuf,
+            bytes: Vec<u8>,
+            durable: bool,
+        },
+        Remove {
+            path: PathBuf,
+        },
+        Rename {
+            from: PathBuf,
+            to: PathBuf,
+        },
+        Flush {
+            dir: PathBuf,
+        },
+        /// A Publish request arrived at the node, as these bytes.
+        Received {
+            bytes: Vec<u8>,
+        },
+    }
+
+    thread_local! {
+        static TRACE: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn start_trace() {
+        TRACE.with(|trace| *trace.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn take_trace() -> Vec<Op> {
+        TRACE.with(|trace| trace.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(crate) fn record(op: Op) {
+        TRACE.with(|trace| {
+            if let Some(trace) = trace.borrow_mut().as_mut() {
+                trace.push(op);
+            }
+        });
+    }
 }
 
 fn hook(_point: &'static str, _lock: &FileLock) {
@@ -589,11 +635,44 @@ fn flush_parent(dir: &Path) -> io::Result<()> {
 
 fn flush_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
-    probe::flushed(dir);
+    {
+        probe::flushed(dir);
+        probe::record(probe::Op::Flush {
+            dir: dir.to_path_buf(),
+        });
+    }
     javelin_os::flush_dir(dir)
 }
 
+/// `javelin_os::write_atomic`, seen by the power-loss model in tests.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    javelin_os::write_atomic(path, bytes, durable)?;
+    #[cfg(test)]
+    probe::record(probe::Op::Write {
+        path: path.to_path_buf(),
+        bytes: bytes.to_vec(),
+        durable,
+    });
+    Ok(())
+}
+
+fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    fs::rename(from.as_ref(), to.as_ref())?;
+    #[cfg(test)]
+    probe::record(probe::Op::Rename {
+        from: from.as_ref().to_path_buf(),
+        to: to.as_ref().to_path_buf(),
+    });
+    Ok(())
+}
+
 fn remove_if_present(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if path.exists() {
+        probe::record(probe::Op::Remove {
+            path: path.to_path_buf(),
+        });
+    }
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -629,7 +708,7 @@ fn encode(request: &FrozenRequest, sent: bool) -> Vec<u8> {
     out
 }
 
-fn read_item(path: &Path) -> io::Result<Option<PublishItem>> {
+pub(crate) fn read_item(path: &Path) -> io::Result<Option<PublishItem>> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
