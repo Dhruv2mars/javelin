@@ -13,7 +13,9 @@ pub const MAX_DEPTH: usize = 256;
 ///
 /// `.javelin` is Javelin's own control name, so no tracked path may use it or any name a
 /// supported filesystem resolves to it: another letter case, trailing dots or spaces (Windows
-/// drops them), or its NTFS short name.
+/// drops them), or its usual NTFS short name. NTFS can hand out another short name when that
+/// one is taken, so a Windows materializer must also check that a folder it is about to
+/// write into is not the control folder by identity; none exists yet.
 ///
 /// A name one platform cannot hold (a Windows device name such as `aux.c`, two names that
 /// differ only in case) is still a valid repository path: other platforms track such files.

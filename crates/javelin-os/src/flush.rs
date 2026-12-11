@@ -49,9 +49,6 @@ pub fn flush_dir(dir: &Path) -> io::Result<()> {
 ///
 /// The temporary file is a new sibling this call created, so concurrent writers never share
 /// one and a file this call did not create is never removed; the last rename wins.
-///
-/// Windows has no folder flush. A durable replace there asks for a write-through rename
-/// (`MOVEFILE_WRITE_THROUGH`), which returns once the rename is on disk.
 pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -79,54 +76,38 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> 
             Err(error) => return Err(error),
         }
     };
-    // From here the temporary file is this call's own, and a failure removes it.
-    let result = (|| {
+    // The temporary file is this call's own until the rename; only a failure before that
+    // removes it. After the rename the name is free for anyone, so it is never touched again.
+    let written = (|| {
         file.write_all(bytes)?;
         if durable {
             full_flush(&file)?;
         }
         drop(file);
-        replace(&temp, path, durable)?;
-        if durable {
-            flush_dir(dir)?;
-        }
-        Ok(())
+        fs::rename(&temp, path)
     })();
-    if result.is_err() {
+    if let Err(error) = written {
         let _ = fs::remove_file(&temp);
+        return Err(error);
     }
-    result
-}
-
-#[cfg(not(windows))]
-fn replace(temp: &Path, path: &Path, _durable: bool) -> io::Result<()> {
-    fs::rename(temp, path)
-}
-
-#[cfg(windows)]
-fn replace(temp: &Path, path: &Path, durable: bool) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
-
-    if !durable {
-        return fs::rename(temp, path);
-    }
-    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let (from, to) = (wide(temp), wide(path));
-    // SAFETY: both buffers are NUL-terminated UTF-16 that outlive the call.
-    let moved = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
-        return Err(io::Error::last_os_error());
+    if durable {
+        flush_rename(dir, path)?;
     }
     Ok(())
+}
+
+/// Makes a finished rename survive power loss.
+#[cfg(unix)]
+fn flush_rename(dir: &Path, _path: &Path) -> io::Result<()> {
+    flush_dir(dir)
+}
+
+/// Windows has no folder flush. Flushing the renamed file forces NTFS's log through every
+/// record written before the flush, the rename's included. No power-cut test has confirmed
+/// this on Windows, which is not yet a platform the local core supports.
+#[cfg(not(unix))]
+fn flush_rename(_dir: &Path, path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).open(path)?.sync_all()
 }
 
 #[cfg(test)]
