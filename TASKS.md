@@ -79,7 +79,26 @@ Wave 2 (after wave 1 is integrated at the stack tip):
   an owner decision. Not built: Publish, unclean-start recovery, the command line, the detached
   checkpoint finisher, the evict and warm-folder pressure steps. Sol review pending.
 - [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6;
-  `feat/vcs-recovery` off `feat/vcs-runtime`; in progress).
+  `feat/vcs-recovery`, trail 159 on trail 158, HEAD `35694dca`). Built: Publish from a Layer
+  (pre-send checks, change list, the frozen request durable before any send, one outstanding
+  per Layer, each node answer), offline save, checkpoint, hibernate and reopen, a queued
+  Publish sent unchanged later, and `recover_machine`, the one unclean-start entry point in
+  section 10's order. The `Node` trait gains `read_log` and `rebase` (default: unsupported);
+  the node is still the mock. Checked: fmt, workspace clippy, clippy for the Linux and Windows
+  targets, cargo deny, the packager test, 583 tests across nine crates without the FSEvents
+  ones; SIGKILL at each named step of Publish and of recovery plus the power-loss model of the
+  frozen request, 15 tests, 10 runs in a row. Probe `tools/vcs-probes/recovery.sh`, 100 Layers
+  of 2,000 files: already recovered p50 17 us; after a restart 2.3 s (34 s before the agent's
+  three fixes); one torn log 2.4 s; a queued Publish 2.5 s; disk reads not measured cold (a
+  purge needs sudo). The lead's check found a recovery bug, fixed with two tests (`2797c348`):
+  a folder replaced after the restart by a link or a file made recovery restore the files
+  under it through the link, outside the Layer's folder, or fail with EEXIST on every command.
+  No recovery-level test yet for: queue items against logs, the pending file and save lock,
+  trash and budget (each has its own crate's tests). Not built: pins for a queued snapshot's
+  bytes, `publish --update`, `layer update`, the session-record warning, the `offline` answer
+  for older content. Not run on Linux. Sol review pending.
+- [ ] `javelin core publish`, `layer close`, the recovery report, recovery before every
+  command and the sender's start (`feat/vcs-core-publish` off `feat/vcs-recovery`; in progress).
 - [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7;
   `feat/vcs-agent`, trail 158 on trail 156, crate `javelin-agent`, HEAD `be551837`). Built: one
   output contract (one JSON object on stdout, exit 0 or 1), the Layer, checkpoint, hold, hook,
@@ -206,6 +225,24 @@ Follow-ups found on the way:
 - Sol reviews: the Codex quota ran out on 2026-12-11 (back 2026-12-15 12:54). Done: model
   (3 rounds), foundation (2), sender (2), log (1), trash (1). Not yet run: log round 2, trash
   round 2, sender round 3, and round 1 for capture, journal, layers, runtime and the gate runner.
+- Area 6 readings of sections 9 and 10 for the owner to confirm: (1) the "clean close" mark
+  is a per-Layer open mark holding the boot ID, removed by hibernation and `close`; (2)
+  "modified after the restart" is mtime or ctime later than the boot time; (3) a path the log
+  or base expects and the disk lacks is restored and reported as missing (the table has no
+  row; an unsaved delete made before the crash is undone); (4) the node's tail is appended
+  only when its frames re-encode byte for byte, else the resend path; (5) the node's
+  un-checkpointed tail is kept under `<layer>/recovered/node/`, not the hibernation stash; (6)
+  recovery intents are not flushed (a power cut starts a new boot, which recovers again); (7)
+  the retry job is installed by `hooks install` only, never per queue; (8) recovery ignores
+  capture's `trusted` flag and checks unlogged paths by stat, as section 10 says.
+- Conflict: `docs/build-contract.md:57` says a published Layer becomes read-only; vcs.md's
+  per-path reference state assumes the Layer goes on after Publish. Area 6 followed vcs.md.
+  The build contract needs the owner's edit.
+- Recovery: a path deleted after the restart and before the first Javelin command is restored
+  as missing (nothing dates a delete; the parent folder's mtime could). A restore makes its
+  folders without following a link but is not root-anchored like the machine crate's moves.
+- When `snapshot.rs` from trail 152 merges under area 6, Publish's "nothing unread" check must
+  use `Report::unread()` in place of `report.uncertain`.
 - `javelin core hooks install` rewrites a tool's JSON file with sorted keys: the meaning is
   kept, the user's key order and formatting are not. Keeping order needs serde_json's
   `preserve_order`, which changes map order for every crate in the build: check nothing hashes
