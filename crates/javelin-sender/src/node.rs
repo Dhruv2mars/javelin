@@ -152,13 +152,6 @@ pub struct Chunk {
     pub bytes: Vec<u8>,
 }
 
-/// A checkpoint the node or the local log holds: its position and the Layer state hash.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CheckpointMark {
-    pub position: Position,
-    pub state: ContentId,
-}
-
 /// One path's new state in a change list; `None` deletes it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Change {
@@ -222,43 +215,6 @@ pub enum PublishOutcome {
     InFlight,
 }
 
-/// One piece of an offline-suffix resend: frames after the shared checkpoint, held in the
-/// node's side slot for `recovery` until the seal.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SuffixUpload {
-    pub recovery: ActionId,
-    pub device: DeviceId,
-    pub layer: LayerId,
-    /// The last checkpoint both sides hold; the suffix starts after it.
-    pub checkpoint: Position,
-    pub frames: Vec<Frame>,
-}
-
-/// Installs an uploaded suffix as the Layer's tail, in one step on the node.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Seal {
-    pub recovery: ActionId,
-    pub device: DeviceId,
-    pub layer: LayerId,
-    pub checkpoint: Position,
-    /// The node tail the device read; a different one means it moved and the exchange restarts.
-    pub expected_tail: Tail,
-    /// The suffix's last position; `checkpoint` for an empty suffix.
-    pub last: Position,
-    /// `suffix_hash` over every suffix frame, in order.
-    pub suffix_hash: ContentId,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "outcome")]
-pub enum SealOutcome {
-    /// The suffix is the tail; `stashed` node records after the checkpoint went to a node stash
-    /// record (never spliced into the Layer).
-    Sealed { tail: Position, stashed: u64 },
-    /// `recovery_tail_moved`: the node's tail is not the one the seal expected.
-    TailMoved { tail: Tail },
-}
-
 /// Why a node call didn't produce an answer. Unreachable means `offline`, and is never a
 /// refusal: the same request is retried later.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -313,10 +269,6 @@ pub trait Node: Send + Sync {
         chunks: &[Chunk],
     ) -> Result<(), NodeError>;
 
-    fn layer_tail(&self, layer: LayerId) -> Result<Tail, NodeError>;
-
-    fn checkpoints(&self, layer: LayerId) -> Result<Vec<CheckpointMark>, NodeError>;
-
     /// Sends a frozen Publish. A retry with the same action ID returns the same outcome at
     /// any later time; the same ID with other bytes is refused `operation_id_reused`.
     fn publish(
@@ -327,12 +279,6 @@ pub trait Node: Send + Sync {
 
     /// The outcome recorded for an action ID, or `None` if the node never received it.
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError>;
-
-    /// The offline-suffix exchange, step 3: frames into the recovery side slot.
-    fn upload_suffix(&self, upload: &SuffixUpload) -> Result<(), NodeError>;
-
-    /// The offline-suffix exchange, steps 4 and 5. Same recovery ID, the first result.
-    fn seal_suffix(&self, seal: &Seal) -> Result<SealOutcome, NodeError>;
 }
 
 /// Which node holds a Layer's repo. `repo` names the repo, so a sender groups one batch per

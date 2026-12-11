@@ -13,12 +13,12 @@ use common::{Machine, harness_device};
 use javelin_model::{ActionId, ContentId, DeviceId, ErrorCode, LayerId, Mode, Position, RepoPath};
 use javelin_os::FileLock;
 use javelin_sender::{
-    Batch, BatchResult, Change, CheckpointMark, Chunk, Entry, Error, Frame, FrozenRequest,
-    Interactive, ItemName, LayerFrames, LayerLogs, Node, NodeError, ParkReason, PublishOutcome,
-    PublishRequest, Registered, Seal, SealOutcome, Settings, SuffixOutcome, SuffixUpload, Tail,
+    Batch, BatchResult, Change, Chunk, Entry, Error, Frame, FrozenRequest, Interactive, ItemName,
+    LayerFrames, LayerLogs, Node, NodeError, ParkReason, PublishOutcome, PublishRequest,
+    Registered, Settings,
     fake::Record,
     mock::{Faults, MockNode},
-    resend_offline_suffix, sync_interactive, sync_os_job,
+    sync_interactive, sync_os_job,
 };
 
 fn interactive(machine: &Machine, node: &Arc<MockNode>) -> Interactive {
@@ -501,14 +501,6 @@ impl Node for Recording {
         self.note("chunks");
         self.inner.upload_chunks(call, device, chunks)
     }
-    fn layer_tail(&self, layer: LayerId) -> Result<Tail, NodeError> {
-        self.note("tail");
-        self.inner.layer_tail(layer)
-    }
-    fn checkpoints(&self, layer: LayerId) -> Result<Vec<CheckpointMark>, NodeError> {
-        self.note("checkpoints");
-        self.inner.checkpoints(layer)
-    }
     fn publish(
         &self,
         device: DeviceId,
@@ -520,14 +512,6 @@ impl Node for Recording {
     fn resolve(&self, action: ActionId) -> Result<Option<PublishOutcome>, NodeError> {
         self.note("resolve");
         self.inner.resolve(action)
-    }
-    fn upload_suffix(&self, upload: &SuffixUpload) -> Result<(), NodeError> {
-        self.note("suffix");
-        self.inner.upload_suffix(upload)
-    }
-    fn seal_suffix(&self, seal: &Seal) -> Result<SealOutcome, NodeError> {
-        self.note("seal");
-        self.inner.seal_suffix(seal)
     }
 }
 
@@ -576,67 +560,6 @@ fn interactive_sync_offline_returns_offline_with_the_count_after_one_try() {
     assert_eq!(outcome.code(), Some(ErrorCode::Offline));
     assert_eq!(log.lock().unwrap().len(), 1, "{:?}", log.lock().unwrap());
     assert!(machine.clock.slept().is_empty());
-}
-
-#[test]
-fn the_offline_suffix_resend_makes_the_local_log_the_tail() {
-    let machine = Machine::new();
-    let node = MockNode::in_memory();
-    let device = harness_device(&machine.root);
-    let layer = machine.layer();
-    let state = ContentId::of(b"state at 2");
-    let lock = FileLock::acquire(&machine.logs.save_lock(layer)).unwrap();
-    let mut local = vec![
-        machine
-            .logs
-            .append(&lock, layer, &Record::save(b"a"))
-            .unwrap(),
-    ];
-    local.push(
-        machine
-            .logs
-            .append(&lock, layer, &Record::checkpoint(state))
-            .unwrap(),
-    );
-    // The node also holds two records the crash lost locally.
-    let mut held = local.clone();
-    held.push(Frame::new(Position(3), b"lost locally 3".to_vec()));
-    held.push(Frame::new(Position(4), b"lost locally 4".to_vec()));
-    node.upload_batch(&Batch {
-        id: ActionId::generate().unwrap(),
-        device,
-        layers: vec![LayerFrames {
-            layer,
-            expected: Position::ZERO,
-            frames: held,
-        }],
-    })
-    .unwrap();
-    for text in ["after restart 3", "after restart 4", "after restart 5"] {
-        machine
-            .logs
-            .append(&lock, layer, &Record::save(text.as_bytes()))
-            .unwrap();
-    }
-    drop(lock);
-    let outcome = resend_offline_suffix(&node, &*machine.logs, device, layer, 1 << 20).unwrap();
-    assert_eq!(
-        outcome,
-        SuffixOutcome::Sealed {
-            checkpoint: Position(2),
-            tail: Position(5),
-            stashed: 2
-        }
-    );
-    assert_eq!(
-        bytes_of(node.frames(layer).unwrap()),
-        bytes_of(machine.logs.all_frames(layer).unwrap())
-    );
-    assert_eq!(node.stash().unwrap()[0].frames.len(), 2);
-    assert_eq!(
-        machine.logs.positions(layer).unwrap().unwrap().acknowledged,
-        Position(5)
-    );
 }
 
 #[test]
