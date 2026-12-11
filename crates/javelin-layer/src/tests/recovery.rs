@@ -528,3 +528,56 @@ fn section_10_two_recoveries_racing_recover_each_layer_once() {
     assert!(recover(&fx, None).already_done);
     let _ = Arc::strong_count(&fx.node);
 }
+
+/// Section 10, "Unclean-start recovery": recovery restores into the Layer's folder and nowhere
+/// else. A folder replaced by a link after the restart is a new save: what the base held under
+/// it is not written back through the link.
+#[test]
+fn section_10_recovery_never_writes_through_a_link_that_replaced_a_folder() {
+    let fx = Fixture::new(&[text("dir/a.txt", "a"), text("same.txt", "same")]);
+    let id = fx.layer(Scope::full());
+    edit(&fx, &id, "same.txt", b"v1");
+    checkpoint(&fx.runtime, &id);
+    restart_layers(&fx, &[id], Some(SystemTime::now() - Duration::from_secs(1)));
+    let folder = fx.folder(&id);
+    let outside = tempfile::tempdir().unwrap();
+    fs::remove_dir_all(folder.join("dir")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), folder.join("dir")).unwrap();
+    let runtime = fx.reopened();
+    runtime.hook(&id, &[folder.join("same.txt")]).unwrap();
+    assert_eq!(
+        fs::read_dir(outside.path()).unwrap().count(),
+        0,
+        "recovery wrote outside the Layer"
+    );
+    assert!(
+        fs::symlink_metadata(folder.join("dir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let report = runtime.last_recovery(&id).unwrap().unwrap();
+    assert!(report.restored.is_empty(), "{:?}", report.restored);
+    assert!(!runtime.status(&id).unwrap().recovery.unclean);
+}
+
+/// Section 10, "Unclean-start recovery" ("It is restartable"): a folder replaced by a file
+/// after the restart is a new save too, and recovery finishes instead of failing on every
+/// command while trying to restore the files that were under it.
+#[test]
+fn section_10_recovery_finishes_when_a_file_replaced_a_folder_after_the_restart() {
+    let fx = Fixture::new(&[text("docs/b.txt", "b"), text("same.txt", "same")]);
+    let id = fx.layer(Scope::full());
+    edit(&fx, &id, "same.txt", b"v1");
+    checkpoint(&fx.runtime, &id);
+    restart_layers(&fx, &[id], Some(SystemTime::now() - Duration::from_secs(1)));
+    let folder = fx.folder(&id);
+    fs::remove_dir_all(folder.join("docs")).unwrap();
+    fs::write(folder.join("docs"), b"now a file").unwrap();
+    let runtime = fx.reopened();
+    runtime.hook(&id, &[folder.join("same.txt")]).unwrap();
+    assert_eq!(fs::read(folder.join("docs")).unwrap(), b"now a file");
+    let report = runtime.last_recovery(&id).unwrap().unwrap();
+    assert!(report.restored.is_empty(), "{:?}", report.restored);
+    assert!(!runtime.status(&id).unwrap().recovery.unclean);
+}

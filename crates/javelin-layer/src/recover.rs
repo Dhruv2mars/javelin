@@ -562,9 +562,9 @@ fn stash_copy(from: &Path, to: &Path) -> io::Result<()> {
 /// Replaces whatever is at `target` with `bytes` under `mode`, by rename, so a kill leaves the
 /// old entry or the new one and never a half-written file recovery would later take for a new
 /// edit.
-fn restore_entry(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
+fn restore_entry(root: &Path, target: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
     let parent = target.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    plain_folders(root, parent)?;
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
@@ -590,6 +590,36 @@ fn restore_entry(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
         fs::remove_dir_all(target)?;
     }
     fs::rename(&temp, target)
+}
+
+/// Makes the folders from `root` down to `dir`, following no link: an entry that is not a
+/// folder where one belongs is an error, never a way out of the Layer's folder.
+fn plain_folders(root: &Path, dir: &Path) -> io::Result<()> {
+    let Ok(below) = dir.strip_prefix(root) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is outside the Layer's folder", dir.display()),
+        ));
+    };
+    let mut at = root.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a folder", at.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match fs::create_dir(&at) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn read_entry(path: &Path, meta: &fs::Metadata) -> io::Result<Vec<u8>> {
@@ -844,10 +874,25 @@ impl Runtime {
                 }
             }
         }
+        // A file or link that stays where a folder was (kept as a new save, held or ignored)
+        // took the place of everything below it: those paths are not missing, and restoring
+        // them would write through the link or fail on the file.
+        let leaving: HashSet<RepoPath> = fixes
+            .iter()
+            .filter(|(_, fix)| matches!(fix, Fix::Remove(_)))
+            .map(|(path, _)| path.clone())
+            .collect();
         for path in expected.keys() {
-            if !seen.contains(path) && !holds.get(path).is_some() {
-                fixes.push((path.clone(), Fix::Restore(Case::Missing)));
+            if seen.contains(path) || holds.get(path).is_some() {
+                continue;
             }
+            if path
+                .ancestors()
+                .any(|above| seen.contains(&above) && !leaving.contains(&above))
+            {
+                continue;
+            }
+            fixes.push((path.clone(), Fix::Restore(Case::Missing)));
         }
         for (path, fix) in fixes {
             let at = on_disk(folder, &path);
@@ -896,7 +941,7 @@ impl Runtime {
                         Some(to)
                     };
                     kill::point("recover:stashed");
-                    restore_entry(&at, &bytes, want.mode)?;
+                    restore_entry(folder, &at, &bytes, want.mode)?;
                     report.restored.push(RestoredPath {
                         path,
                         case,
