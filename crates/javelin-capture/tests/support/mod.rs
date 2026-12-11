@@ -5,7 +5,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use javelin_capture::{
@@ -41,10 +41,23 @@ impl Fixture {
             stash: root.path().join("stash"),
         };
         fs::create_dir_all(&dirs.folder).unwrap();
+        // The base files look written well before their stats were recorded, as real ones are:
+        // a test's rewrite then moves mtime even on a volume whose clock ticks coarsely (NTFS
+        // keeps size, mtime, ChangeTime and file ID for a same-size rewrite inside one tick).
+        let written_at = SystemTime::now() - Duration::from_secs(10);
         for (path, bytes) in files {
-            write(&dirs.folder.join(path), bytes);
+            let full = dirs.folder.join(path);
+            write(&full, bytes);
+            fs::File::options()
+                .write(true)
+                .open(&full)
+                .unwrap()
+                .set_modified(written_at)
+                .unwrap();
         }
         let (mut base, _) = MemoryBase::adopt(&dirs.folder).unwrap();
+        // Recorded after the files' changes settled. Setting mtime moved ctime to now, so the
+        // record is placed past the racy window of that.
         base.set_recorded_at(now_ns() + 2 * RACY_NS);
         Self {
             _root: root,
