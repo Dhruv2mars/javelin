@@ -46,7 +46,16 @@ Wave 1 (one branch, worktree, subagent and trail each; all branch from the found
 
 Wave 2 (after wave 1 is integrated here):
 - [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
-  the real scan.
+  the real scan (`feat/vcs-runtime`, crate `javelin-layer`). Built: 15 tests (end to end, rebuild
+  equals the folder, SIGKILL at every step of save, checkpoint, hibernate, reopen, widen and
+  narrow, hibernate and reopen with ignored and local files and a stub write, 100 Layers from
+  100 processes under a tight budget and one sender); probe `tools/vcs-probes/runtime.sh`. At
+  100k files: hook p95 20.6 ms, status p95 0.2 ms, save-to-node p95 2.0 s, reopen p95 1.5 s.
+  Misses: hibernate p95 10.9 s (2.5 s when the folder's stats are indexed; target 2 s) and any
+  scan right after a clone or rebuild takes 8 s, because capture clones each file to hash it
+  (~80 us a file on APFS) and a fresh clone's stats are not trusted for 2 s. Not built: publish,
+  unclean-start recovery, the command line, the detached checkpoint finisher, evict and
+  warm-folder pressure steps.
 - [ ] Sender uploads from the logs; offline behaviour, unclean-start recovery, queued and frozen
   Publish (area 6).
 - [ ] Agent interface: the JSON contract, status, doctor (area 7).
@@ -360,6 +369,7 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-06 | Gate 2 `process/no-javelin-process-between-commands` (Windows reference) | change detector | counted any bun.exe; the reference model now runs under its own image name |
 | 2026-12-06 | packaging smoke (main) | caught regression | the packager did not copy `crates/javelin-node-cloudflare`, a new workspace member |
 | 2026-12-10 | Native packages (packager tests, reproducible build; all OSes, feat/vcs-core) | caught regression | the packager's source list lacked the six new local-core crates, so the copied tree named workspace members it did not hold; `source_files` and both test copies now list them |
+| 2026-12-11 | javelin-layer `a_hundred_layers_from_a_hundred_processes_each_save_into_their_own_log` (feat/vcs-runtime) | caught regression | machine recovery read another process's create intent while `write_atomic` was still writing its temporary sibling, and failed with Corrupt; recovery now reads only finished `.json` intents |
 | 2026-12-10 | Checks: cargo deny (feat/vcs-core) | caught regression | three new advisories on serde_json 1.0.154 (RUSTSEC-2026-0649, -0650, -0659) and yanked serde 1.0.229, published after main's last run; Cargo.lock moves to serde_json 1.0.157 and serde 1.0.230 |
 
 ## Merge rule for flaky tests (2026-10-28)
