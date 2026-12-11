@@ -78,8 +78,10 @@ Wave 2 (after wave 1 is integrated at the stack tip):
   clones each file to hash it (~80 us a file on APFS). The fix changes capture's trust rule:
   an owner decision. Not built: Publish, unclean-start recovery, the command line, the detached
   checkpoint finisher, the evict and warm-folder pressure steps. Sol review pending.
-- [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6).
-- [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7).
+- [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6;
+  `feat/vcs-recovery` off `feat/vcs-runtime`; in progress).
+- [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7;
+  `feat/vcs-agent` off `feat/vcs-runtime`; in progress).
 - [x] Linux verification on the Instabox VM (2026-12-11; Debian 13, kernel 6.18, 4 vCPU, 8 GB;
   loop-backed XFS with reflink and ext4; stack tip `34e7532` plus `37de16a`). Tests: 371 pass on
   each filesystem (os 12, model 35, log 48, sender 64, machine 123 with the kill tests, capture
@@ -104,13 +106,15 @@ Wave 2 (after wave 1 is integrated at the stack tip):
   The box was cleaned (mounts, images, source, cargo cache, `btrfs-progs`) and stopped. Not run
   on Linux: the sender round-2 fixes (CI covers them) and btrfs (the VM kernel has none).
 - [ ] Proof-gate runner over `tools/vcs-probes/` against the section 13 numbers
-  (`feat/vcs-gate`, crate `javelin-vcs-gate`, entry `tools/vcs-probes/gate.sh`; not pushed yet).
+  (`feat/vcs-gate`, crate `javelin-vcs-gate`, entry `tools/vcs-probes/gate.sh`; trail 157).
   Built: a table of 68 gates for macOS with the spec clause, probe line, key and target of
   each; 25 tests on recorded output; exit 0, 1 on a miss, 2 on a probe failure. First real run
   on this Mac (26 minutes): 11 pass, 2 miss (a scoped 11k-entry Layer ready p95 165 ms against
   100 ms; the hook's index load at 100k changed paths 30.3 ms against 30 ms), 14 reported, 41
   not measured (head-to-head, dependencies, build cache, crash and recovery, Publish have no
-  probe). The runtime probe's rows are being added; they turn hibernate into a miss.
+  probe). With the runtime probe's rows (`ab63101d`): 76 gates, 14 pass, 3 miss, 19 reported, 40
+  not measured; the third miss is hibernate p95 11.15 s against 2 s (see the capture trust rule
+  under the runtime item). Sol review pending.
 
 Conflicts between the existing code and the locked spec (the spec wins):
 - Content IDs: `javelin::ObjectId::for_blob` hashes a kind tag plus the bytes; the spec names a
@@ -160,12 +164,25 @@ Follow-ups found on the way:
   capture reads a file between two stats and accepts when they are equal. A same-size
   overwrite inside one timestamp tick leaves them equal, so a torn file can be saved: seen on
   NTFS, and by the same argument possible on ext4 with Linux before 6.13 (CI's kernel and the
-  VM's are newer). The capture agent is on it (trail 152). Not fixed yet.
+  VM's are newer). Fixed on trail 152 (`e0819975`): a file is read from a clone where the volume
+  clones; else under a Linux read lease (`F_SETLEASE F_RDLCK`), or on Windows through an open
+  that denies writers; else it is saved only when its timestamps are older than 3 s, and a
+  younger file is reported unsettled and stays dirty. A file that could not be read safely is
+  never saved and is in `Report::unread()`. Checked: 302 tests on macOS, clippy for the Windows
+  and Linux targets, javelin-capture 62/62 on ext4, XFS and tmpfs on the Linux VM and 15 runs
+  in a row on ext4 and on tmpfs. Windows waits on CI. Cost on a volume without clones (HFS+):
+  hook p95 6.9 to 17.9 ms, a pre-Publish scan 2.95 s.
+  Owner decision: the lease and the exclusive open reach the writer. On Linux a writer's
+  `open` waits until the read ends (an `O_NONBLOCK` open gets EWOULDBLOCK); on Windows a
+  writer's open fails with a sharing violation during the read. The alternative is the 3 s
+  timestamp window everywhere, which never touches a writer but delays every save of a fresh
+  file by up to 3 s.
 - Windows, local core: the trash, hibernation and scope changes refuse (no anchored moves);
   their scenario tests are Unix-only and one Windows test checks the refusal. There is no boot
   ID on Windows, so the budget is never recounted after a restart there (that test runs where
   the boot ID is read). Two more capture failures on Windows (a scan with holds: "Access is
-  denied"; an exact-path hook that saves nothing) are with the capture agent.
+  denied"; an exact-path hook that saves nothing) are fixed on trail 152 (`b63d48e0`, `93040e10`);
+  Windows waits on CI.
 - Linux: the disk reserve counts bytes only. The layers probe's burst of 100 creates ran a 16 GB
   XFS volume out of inodes (XFS caps inode space at 25% of a small volume) and failed inside
   materialize with ENOSPC while bytes were free. The create check should also count free inodes
@@ -178,7 +195,11 @@ Follow-ups found on the way:
   Windows is a supported platform for the local core.
 - Sol reviews: the Codex quota ran out on 2026-12-11 (back 2026-12-15 12:54). Done: model
   (3 rounds), foundation (2), sender (2), log (1), trash (1). Not yet run: log round 2, trash
-  round 2, and round 1 for capture, journal and layers.
+  round 2, sender round 3, and round 1 for capture, journal, layers, runtime and the gate runner.
+- `javelin-layer` `tests::kills::a_hibernation_killed_at_any_step_loses_nothing` failed once
+  (2026-12-11, 1 of 33 runs, while four agents were building; the message was not captured). 12
+  quiet runs and 20 runs under four parallel copies then passed. Unexplained; capture the
+  output if it shows again.
 
 ## Direction of 2026-10-26
 
