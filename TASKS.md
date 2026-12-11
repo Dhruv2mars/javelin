@@ -67,12 +67,17 @@ is ticked when the area is built, verified here and through its Sol review.
   unit ran the command when an item appeared and not when the queue was empty.
 
 Wave 2 (after wave 1 is integrated at the stack tip):
-- [ ] The Layer runtime: one crate binding the pieces. Saves and checkpoints go to the real
-  log (a `SaveSink` over `javelin-log`), the sender reads the real logs (`LayerLogs`), hibernate
-  and reopen run over the real scan and rebuild from base plus log, the budget's `Trash` and
-  `Pressure` hooks call the trash and hibernate modules. One `LayerPaths`, one `Scope`, one
-  pending-file format (today the machine crate has two of each of the first two, and capture and
-  journal each define the third).
+- [ ] The Layer runtime: save and checkpoint over the real log; hibernate, reopen and scope over
+  the real scan (`feat/vcs-runtime`, trail 156, crate `javelin-layer`). Built: 15 tests (end to
+  end, rebuild equals the folder, SIGKILL at every step of save, checkpoint, hibernate, reopen,
+  widen and narrow, 100 Layers from 100 processes under a tight budget and one sender); 404
+  tests across the seven crates; probe `tools/vcs-probes/runtime.sh`. At 100k files: hook p95
+  20.6 ms, status p95 0.2 ms, save-to-node p95 2.0 s, reopen p95 1.5 s. Misses: hibernate p95
+  10.9 s after a reopen (2.5 s on a first hibernation; target 2 s), and any scan right after a
+  clone or rebuild takes 8 s, because a fresh clone's stats are not trusted for 2 s and capture
+  clones each file to hash it (~80 us a file on APFS). The fix changes capture's trust rule:
+  an owner decision. Not built: Publish, unclean-start recovery, the command line, the detached
+  checkpoint finisher, the evict and warm-folder pressure steps. Sol review pending.
 - [ ] Offline behaviour, unclean-start recovery, queued and frozen Publish (area 6).
 - [ ] Agent interface: the JSON contract, status, doctor, under `javelin core` (area 7).
 - [x] Linux verification on the Instabox VM (2026-12-11; Debian 13, kernel 6.18, 4 vCPU, 8 GB;
@@ -98,7 +103,14 @@ Wave 2 (after wave 1 is integrated at the stack tip):
     entries.
   The box was cleaned (mounts, images, source, cargo cache, `btrfs-progs`) and stopped. Not run
   on Linux: the sender round-2 fixes (CI covers them) and btrfs (the VM kernel has none).
-- [ ] Proof-gate runner over `tools/vcs-probes/` against the section 13 numbers.
+- [ ] Proof-gate runner over `tools/vcs-probes/` against the section 13 numbers
+  (`feat/vcs-gate`, crate `javelin-vcs-gate`, entry `tools/vcs-probes/gate.sh`; not pushed yet).
+  Built: a table of 68 gates for macOS with the spec clause, probe line, key and target of
+  each; 25 tests on recorded output; exit 0, 1 on a miss, 2 on a probe failure. First real run
+  on this Mac (26 minutes): 11 pass, 2 miss (a scoped 11k-entry Layer ready p95 165 ms against
+  100 ms; the hook's index load at 100k changed paths 30.3 ms against 30 ms), 14 reported, 41
+  not measured (head-to-head, dependencies, build cache, crash and recovery, Publish have no
+  probe). The runtime probe's rows are being added; they turn hibernate into a miss.
 
 Conflicts between the existing code and the locked spec (the spec wins):
 - Content IDs: `javelin::ObjectId::for_blob` hashes a kind tag plus the bytes; the spec names a
@@ -139,6 +151,21 @@ Follow-ups found on the way:
   record waits on the clones' metadata. F_BARRIERFSYNC would fix it at a durability cost: an
   owner decision.
 - FSEvents history purged by age without a UUID change is not detected.
+- FSEvents under load (2026-12-11): with another process loading fseventsd, a write was once
+  followed by a Clean read that did not report it (`write_then_read_a_thousand_times`: 1 miss
+  in about 6 loaded runs), reads and registrations fail with "cursor table busy" after 10 s,
+  and at a load average of 60 all ten FSEvents tests fail. A lost change is the one thing the
+  reader must never do; the journal agent is on it (trail 154). Not fixed yet.
+- Saves without clones (2026-12-11, found by CI on Windows): where the volume cannot clone,
+  capture reads a file between two stats and accepts when they are equal. A same-size
+  overwrite inside one timestamp tick leaves them equal, so a torn file can be saved: seen on
+  NTFS, and by the same argument possible on ext4 with Linux before 6.13 (CI's kernel and the
+  VM's are newer). The capture agent is on it (trail 152). Not fixed yet.
+- Windows, local core: the trash, hibernation and scope changes refuse (no anchored moves);
+  their scenario tests are Unix-only and one Windows test checks the refusal. There is no boot
+  ID on Windows, so the budget is never recounted after a restart there (that test runs where
+  the boot ID is read). Two more capture failures on Windows (a scan with holds: "Access is
+  denied"; an exact-path hook that saves nothing) are with the capture agent.
 - Linux: the disk reserve counts bytes only. The layers probe's burst of 100 creates ran a 16 GB
   XFS volume out of inodes (XFS caps inode space at 25% of a small volume) and failed inside
   materialize with ENOSPC while bytes were free. The create check should also count free inodes
@@ -433,6 +460,10 @@ Every test failure fixed in these two weeks, classified (AGENTS.md): a caught re
 | 2026-12-11 | javelin-capture kill test for the pending file (during development) | change detector | its marker parser expected `@@ready` on a line of its own; libtest prints the test name on the same line |
 | 2026-12-11 | javelin-capture lock test (during development) | change detector | it modelled a killed drainer that still held its lock, which a dead process cannot do |
 | 2026-12-11 | javelin-machine hibernate, narrow, trash and Update tests on Linux (20 in CI Linux Test 0, 28 on the VM) | caught regression | a process the kernel refuses to let its own user inspect (another user's, non-dumpable, or more capable) counted as unknown and so busy, and every Linux login runs some, so nothing was ever idle; fixed by the one `uninspected` rule (other users', then `37de16a`) |
+| 2026-12-11 | javelin-machine trash, hibernation and scope scenarios on Windows (37 tests, CI) | neither: a test-scope bug | the scenarios ran where the feature refuses by design ("this platform lacks root-anchored moves"); they now run on Unix only and one Windows test checks the refusal (`a2b2c9f`) |
+| 2026-12-11 | javelin-machine recount-after-restart test on Windows (CI) | caught regression (open) | Windows reads no boot ID, so the budget is never recounted after a restart there; the test now runs where the boot ID is read and the gap is a listed follow-up, not fixed |
+| 2026-12-11 | javelin-capture `a_file_rewritten_during_its_save_is_never_saved_torn` on Windows (CI) | caught regression (open) | without clones the read-between-two-stats fallback accepts a torn read when the timestamps do not move; being fixed on trail 152 |
+| 2026-12-11 | javelin-capture FSEvents tests under machine load (local) | caught regression (open) | one write missed by a Clean read, and "cursor table busy" errors; being fixed on trail 154 |
 
 ## Merge rule for flaky tests (2026-10-28)
 
