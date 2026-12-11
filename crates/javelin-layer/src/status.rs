@@ -196,16 +196,23 @@ impl Runtime {
                 layer: layer_charge,
             },
             publish: self.publish_status(id)?,
-            recovery: RecoveryStatus {
-                unclean,
-                resend: recover::resend_marked(&paths),
-                recovered_from_node: recover::node_kept(&paths)?
-                    .values()
-                    .filter_map(|kept| kept.path.as_ref())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-                restored: recover::last_recovery(&paths)?.map_or(0, |report| report.restored.len()),
-            },
+            recovery: self.recovery_status(id)?,
+        })
+    }
+
+    /// The Layer's unclean-start recovery as status shows it: a few small file reads, no lock,
+    /// nothing changed. Cheap enough to ask of every Layer on the machine.
+    pub fn recovery_status(&self, id: &LayerId) -> Result<RecoveryStatus> {
+        let paths = self.paths(id);
+        Ok(RecoveryStatus {
+            unclean: recover::unclean(&paths)?,
+            resend: recover::resend_marked(&paths),
+            recovered_from_node: recover::node_kept(&paths)?
+                .values()
+                .filter_map(|kept| kept.path.as_ref())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            restored: recover::last_recovery(&paths)?.map_or(0, |report| report.restored.len()),
         })
     }
 }

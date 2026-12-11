@@ -53,7 +53,7 @@ pub use publish::{
 };
 pub use published::PublishedVersion;
 pub use recover::{
-    Case, KeptRecord, LayerRecovery, MachineRecovery, RestoredPath, recover_machine,
+    Case, Closing, KeptRecord, LayerRecovery, MachineRecovery, RestoredPath, recover_machine,
     recovered_this_boot,
 };
 pub use runtime::{Runtime, item_key, sender_paths, stash_key};

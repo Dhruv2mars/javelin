@@ -351,6 +351,11 @@ pub struct KeptRecord {
     pub bytes_kept: bool,
 }
 
+/// Where [`node_kept`] keeps the node's records and the bytes they carried.
+pub fn node_kept_dir(paths: &LayerPaths) -> PathBuf {
+    paths.dir().join(RECOVERED).join(NODE_KEPT)
+}
+
 /// What the node held that the local log won over, by position ("recovered from node: N
 /// paths, see javelin stash").
 pub fn node_kept(paths: &LayerPaths) -> io::Result<BTreeMap<u64, KeptRecord>> {
@@ -962,20 +967,37 @@ impl Runtime {
     /// next boot finds nothing to recover in this Layer. Returns false, closing nothing, when
     /// the checkpoint is still pending or a turn is open.
     pub fn close(&self, id: &LayerId) -> Result<bool> {
+        Ok(self.checkpoint_and_close(id)?.closed)
+    }
+
+    /// [`Runtime::close`] with what it did: the Layer is checkpointed (a turn end's
+    /// checkpoint, so a hook that ends a turn takes one checkpoint, not two), and the open mark
+    /// goes only when that checkpoint is complete and no session has an open turn. A Layer
+    /// that is not live is closed already: a stub holds nothing the log doesn't.
+    pub fn checkpoint_and_close(&self, id: &LayerId) -> Result<Closing> {
         let ctx = self.enter(id)?;
         if ctx.record.state != LayerState::Live {
-            return Ok(true);
+            return Ok(Closing {
+                checkpoint: None,
+                closed: true,
+                open_turns: Vec::new(),
+            });
         }
-        if !javelin_capture::turn::open_turns(&ctx.dirs.control)?.is_empty() {
-            return Ok(false);
+        let checkpoint = self.checkpoint(id, None)?;
+        let open_turns: Vec<String> = javelin_capture::turn::open_turns(&ctx.dirs.control)?
+            .into_iter()
+            .map(|turn| turn.session)
+            .collect();
+        let complete = matches!(checkpoint, javelin_capture::Checkpoint::Complete { .. });
+        let closed = complete && open_turns.is_empty();
+        if closed {
+            clear_open(&ctx.paths)?;
         }
-        match self.checkpoint(id, None)? {
-            javelin_capture::Checkpoint::Complete { .. } => {
-                clear_open(&ctx.paths)?;
-                Ok(true)
-            }
-            javelin_capture::Checkpoint::PendingCapture { .. } => Ok(false),
-        }
+        Ok(Closing {
+            checkpoint: Some(checkpoint),
+            closed,
+            open_turns,
+        })
     }
 
     /// The Layer's last unclean-start recovery report.
@@ -1005,6 +1027,17 @@ pub(crate) mod restart {
     pub(crate) fn forget_machine(machine: &Machine) {
         let _ = fs::remove_file(machine.layout().machine_dir().join(MACHINE_MARK));
     }
+}
+
+/// What [`Runtime::checkpoint_and_close`] did.
+#[derive(Debug)]
+pub struct Closing {
+    /// The checkpoint it took; none for a Layer that is not live.
+    pub checkpoint: Option<javelin_capture::Checkpoint>,
+    /// The open mark is gone: the next boot finds nothing to recover here.
+    pub closed: bool,
+    /// Sessions with an open turn, which kept the Layer open.
+    pub open_turns: Vec<String>,
 }
 
 /// What the whole pass did.
