@@ -875,8 +875,13 @@ mod imp {
 
     /// No process inspection here yet (Windows is a later tier): every folder is in use, so
     /// nothing is hibernated or byte-check deleted on a guess.
-    pub fn collect(snapshot: &mut Snapshot, _policy: Uninspectable) -> io::Result<()> {
-        snapshot.unknown.push(0);
+    pub fn collect(snapshot: &mut Snapshot, policy: Uninspectable) -> io::Result<()> {
+        let uids = uids_of(0);
+        let refusal = Refusal {
+            uids: uids.as_deref(),
+            platform: false,
+        };
+        snapshot.uninspected(0, uninspected(policy, Failure::Other, 0, refusal));
         Ok(())
     }
 
