@@ -959,30 +959,12 @@ fn valid_looking_package_with_a_wrong_binary_hash_leaves_no_temp_directory() {
 
 fn copy_build_sources(dest: &Path) {
     let root_dir = source_root();
-    for file in ["Cargo.toml", "Cargo.lock", "LICENSE"] {
-        fs::copy(root_dir.join(file), dest.join(file)).unwrap();
-    }
-    // Build configuration is a build input (source_files), as it is in the checkout.
-    if root_dir.join(".cargo/config.toml").is_file() {
-        fs::create_dir_all(dest.join(".cargo")).unwrap();
-        fs::copy(
-            root_dir.join(".cargo/config.toml"),
-            dest.join(".cargo/config.toml"),
-        )
-        .unwrap();
-    }
-    for file in walk(&root_dir.join("src"))
-        .into_iter()
-        .chain(walk(&root_dir.join("crates/javelin-cli")))
-        .chain(walk(&root_dir.join("crates/javelin-collaboration")))
-        .chain(walk(&root_dir.join("crates/javelin-control")))
-        .chain(walk(&root_dir.join("crates/javelin-identity")))
-        .chain(walk(&root_dir.join("crates/javelin-merge")))
-        .chain(walk(&root_dir.join("crates/javelin-node")))
-        .chain(walk(&root_dir.join("crates/javelin-node-cloudflare")))
-        .chain(walk(&root_dir.join("crates/javelin-node-worker")))
-        .chain(walk(&root_dir.join("crates/javelin-protocol")))
-        .chain(walk(&root_dir.join("crates/javelin-stack")))
+    // Exactly the files the fingerprint names (so the copy can never fall behind it), plus
+    // the notices the package step reads.
+    let sources = javelin_native_packaging::build::source_files(&root_dir).unwrap();
+    for file in sources
+        .iter()
+        .map(|file| root_dir.join(file))
         .chain(walk(&root_dir.join("tools/native-packaging/notices")))
     {
         let rel = file.strip_prefix(&root_dir).unwrap();

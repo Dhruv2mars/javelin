@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Result, bail, capture, exe_name, host_triple, list_files, rustc_verbose, sha256_file,
+    Result, bail, capture, exe_name, host_triple, list_files, read, rustc_verbose, sha256_file,
     sha256_hex, util::write,
 };
 
@@ -188,8 +188,40 @@ fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// The workspace's member folders other than the root package, as the root manifest lists
+/// them. The manifest is the one list of what a build compiles, so a new member joins the
+/// fingerprint without a second list to keep in step.
+fn workspace_members(source: &Path) -> Result<Vec<String>> {
+    let manifest: toml::Table =
+        toml::from_str(&String::from_utf8(read(&source.join("Cargo.toml"))?)?)?;
+    let Some(members) = manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("members"))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut folders = Vec::new();
+    for member in members
+        .as_array()
+        .ok_or_else(|| crate::Error("workspace.members is not a list".into()))?
+    {
+        let member = member
+            .as_str()
+            .ok_or_else(|| crate::Error("a workspace member is not a string".into()))?;
+        if member.contains(['*', '?', '[']) {
+            bail!(
+                "workspace member {member:?} is a pattern; the fingerprint needs each folder listed"
+            );
+        }
+        if member != "." {
+            folders.push(member.trim_end_matches('/').to_string());
+        }
+    }
+    Ok(folders)
+}
+
 /// The files that define a build: `Cargo.toml`, `Cargo.lock`, `LICENSE`, any
-/// `.cargo/config*`, root `src/**`, CLI/merge/Stack manifests and sources, and
+/// `.cargo/config*`, root `src/**`, every workspace member's manifest and sources, and
 /// adapter licenses, as `/`-joined relative paths.
 pub fn source_files(source: &Path) -> Result<Vec<String>> {
     let mut files = vec![
@@ -207,26 +239,15 @@ pub fn source_files(source: &Path) -> Result<Vec<String>> {
             .into_iter()
             .map(|f| format!("src/{f}")),
     );
-    for package in [
-        "javelin-cli",
-        "javelin-collaboration",
-        "javelin-control",
-        "javelin-identity",
-        "javelin-merge",
-        "javelin-node",
-        "javelin-node-cloudflare",
-        "javelin-node-worker",
-        "javelin-protocol",
-        "javelin-stack",
-    ] {
-        files.push(format!("crates/{package}/Cargo.toml"));
-        if source.join(format!("crates/{package}/LICENSE")).is_file() {
-            files.push(format!("crates/{package}/LICENSE"));
+    for member in workspace_members(source)? {
+        files.push(format!("{member}/Cargo.toml"));
+        if source.join(format!("{member}/LICENSE")).is_file() {
+            files.push(format!("{member}/LICENSE"));
         }
         files.extend(
-            list_files(&source.join(format!("crates/{package}/src")))?
+            list_files(&source.join(format!("{member}/src")))?
                 .into_iter()
-                .map(|f| format!("crates/{package}/src/{f}")),
+                .map(|f| format!("{member}/src/{f}")),
         );
     }
     Ok(files)
