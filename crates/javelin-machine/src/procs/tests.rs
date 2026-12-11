@@ -95,3 +95,162 @@ fn an_idle_folder_is_in_use_only_through_unknown_processes() {
         assert_eq!(used.in_use(), !seen.unknown().is_empty());
     }
 }
+
+fn ids(uids: Option<&[u32]>) -> Refusal<'_> {
+    Refusal {
+        uids,
+        platform: false,
+    }
+}
+
+#[test]
+fn the_uninspectable_rule_ignores_only_another_users_refused_process() {
+    use Failure::{Other, Refused};
+    use Uninspectable::{InUse, OtherUsersIgnored};
+    let me = 501;
+    // Another user's process the system refused: reported, not counted.
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, ids(Some(&[0, 0, 0, 0]))),
+        Uninspected::OtherUser
+    );
+    // This user's process, even refused (a setuid or non-dumpable one): unknown.
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, ids(Some(&[me, me, me, me]))),
+        Uninspected::Unknown
+    );
+    // Any one of its IDs being this user's is enough to stay unknown.
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, ids(Some(&[0, me, 0]))),
+        Uninspected::Unknown
+    );
+    // IDs that can't be read: unknown.
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, ids(None)),
+        Uninspected::Unknown
+    );
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, ids(Some(&[]))),
+        Uninspected::Unknown
+    );
+    // A failure that wasn't a refusal, of anyone's process: unknown.
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Other, me, ids(Some(&[0, 0, 0]))),
+        Uninspected::Unknown
+    );
+    // A protected system binary of this user, refused: the system's, under this policy only.
+    let platform = Refusal {
+        uids: Some(&[me, me, me]),
+        platform: true,
+    };
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Refused, me, platform),
+        Uninspected::System
+    );
+    assert_eq!(
+        uninspected(OtherUsersIgnored, Other, me, platform),
+        Uninspected::Unknown
+    );
+    assert_eq!(
+        uninspected(InUse, Refused, me, platform),
+        Uninspected::Unknown
+    );
+    // The strict policy counts every process it can't read.
+    assert_eq!(
+        uninspected(InUse, Refused, me, ids(Some(&[0, 0, 0]))),
+        Uninspected::Unknown
+    );
+}
+
+#[test]
+fn a_snapshot_counts_no_other_users_process_as_unknown_and_reports_them() {
+    // SAFETY: getuid has no preconditions.
+    let me = unsafe { libc::getuid() };
+    let seen = snapshot();
+    for &pid in seen.unknown() {
+        if let Some(uids) = imp::uids_of(pid) {
+            assert!(uids.contains(&me), "pid {pid} of {uids:?} counted unknown");
+        }
+    }
+    for &pid in seen.others() {
+        if let Some(uids) = imp::uids_of(pid) {
+            assert!(!uids.contains(&me), "pid {pid} of {uids:?} ignored");
+        }
+    }
+    assert_eq!(seen.ignored(), seen.others().len());
+    // On this machine nothing the tests rely on is unknown: hibernation and the drain can run.
+    assert!(seen.unknown().is_empty(), "unknown: {:?}", seen.unknown());
+    // The test's own processes are inspectable: this one is never unknown.
+    assert!(!seen.unknown().contains(&std::process::id()));
+}
+
+#[test]
+fn a_read_only_holder_is_held_for_the_byte_check_and_a_folder_handle_is_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = dir.path().join("read.txt");
+    fs::write(&read, "r").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let reader = Holder::spawn("read", &read);
+    let folder = Holder::spawn("read", &dir.path().join("sub"));
+    let seen = snapshot();
+    let used = seen.file(&fs::symlink_metadata(&read).unwrap());
+    assert_eq!(used.reading, [reader.pid()]);
+    assert!(used.writing.is_empty() && used.held(), "{used:?}");
+    assert_eq!(used.in_use(), !seen.unknown().is_empty());
+    let inside = seen.folder(&dir.path().join("sub")).unwrap();
+    assert!(
+        inside.reading.iter().any(|(pid, _)| *pid == folder.pid()),
+        "{inside:?}"
+    );
+    assert!(
+        inside.folders.iter().any(|(pid, _)| *pid == folder.pid()),
+        "{inside:?}"
+    );
+    assert!(inside.in_use() && inside.may_open_inside() && inside.may_write());
+    let file_only = seen.folder(&read).unwrap();
+    assert!(file_only.folders.is_empty() || !seen.unknown().is_empty());
+}
+
+#[test]
+fn proc_text_is_parsed_strictly() {
+    use super::text::*;
+    assert!(fdinfo_writes("pos:\t0\nflags:\t0100002\nmnt_id:\t1\n").unwrap());
+    assert!(fdinfo_writes("flags:\t0100001\n").unwrap());
+    assert!(!fdinfo_writes("flags:\t0100000\n").unwrap());
+    assert!(fdinfo_writes("pos:\t0\n").is_err());
+    assert!(fdinfo_writes("flags:\tzz\n").is_err());
+
+    assert_eq!(
+        status_uids("Name:\tx\nUid:\t1000\t1000\t0\t1000\nGid:\t1\t1\t1\t1\n"),
+        Some(vec![1000, 1000, 0, 1000])
+    );
+    assert_eq!(status_uids("Uid:\t1000\n"), None);
+    assert_eq!(status_uids("Name:\tx\n"), None);
+
+    let line = "7f00-7f01 rw-s 00000000 fd:01 1234                       /data/m.bin";
+    assert_eq!(
+        shared_writable_map(line).unwrap(),
+        Some(Map {
+            major: 0xfd,
+            minor: 1,
+            inode: 1234,
+            path: "/data/m.bin"
+        })
+    );
+    // Private, read-only and anonymous shared mappings are not file writers.
+    assert_eq!(
+        shared_writable_map("7f00-7f01 rw-p 00000000 fd:01 1234   /x").unwrap(),
+        None
+    );
+    assert_eq!(
+        shared_writable_map("7f00-7f01 r--s 00000000 fd:01 1234   /x").unwrap(),
+        None
+    );
+    assert_eq!(
+        shared_writable_map("7f00-7f01 rw-s 00000000 00:01 0").unwrap(),
+        None
+    );
+    // A line that doesn't read as the format says is an error, never skipped.
+    assert!(shared_writable_map("7f00-7f01 rw-s").is_err());
+    assert!(shared_writable_map("7f00-7f01 rw-s 0 fd01 12 /x").is_err());
+    assert!(shared_writable_map("7f00-7f01 rw-s 0 fd:01 1x2 /x").is_err());
+}

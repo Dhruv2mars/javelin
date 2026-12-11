@@ -4,9 +4,25 @@
 //! remove anything.
 //!
 //! One [`Snapshot`] reads every process once (macOS: libproc; Linux: /proc), then answers any
-//! number of folder and file questions from memory. A process this user may not inspect (most
-//! are root's) can't be ruled out; [`Uninspectable`] says whether it counts as "unknown", and
-//! callers treat unknown as in use.
+//! number of folder and file questions from memory. Callers treat "unknown" as in use.
+//!
+//! Only a confirmed exit (the process is gone) or a confirmed closure (the descriptor is no
+//! longer open, or no longer names a file) rules a process or a descriptor out. Every other
+//! failure while reading a process makes the whole process unknown.
+//!
+//! **The limit of this check.** A process the system refuses to let this user inspect is
+//! decided by one rule, [`uninspected`]: with [`Uninspectable::OtherUsersIgnored`], a refused
+//! process none of whose user IDs (real, effective, saved; on Linux also the filesystem ID) is
+//! this user's is another user's. It is listed in [`Snapshot::others`] and does not count as
+//! using anything: such a process could reach a Layer only with credentials other than this
+//! user's (root, or another account), which is outside what a check run as this user can
+//! promise. Every machine runs such processes (root daemons), so counting them would leave
+//! nothing ever idle. On macOS the same holds for a refused process of this user that runs a
+//! platform binary (Apple's own code-signed system code, which System Integrity Protection
+//! keeps everyone out of, this user included): it is listed in [`Snapshot::system`]. A stock Mac
+//! runs several (ScreenTimeAgent, lsd, nsurlsessiond); counting them, too, would leave nothing
+//! idle. Any other refused process of this same user, and any failed read of a process that was
+//! not refused, stays unknown and blocks hibernation, the byte check and an Update.
 
 use std::{
     collections::HashMap,
@@ -34,7 +50,8 @@ pub struct Snapshot {
     open: Vec<OpenFile>,
     mapped: Vec<MappedFile>,
     unknown: Vec<u32>,
-    ignored: usize,
+    others: Vec<u32>,
+    system: Vec<u32>,
     took: Duration,
     /// Writers and writable mappings by device and inode, so the drainer's per-file question
     /// costs one lookup however many files are open machine-wide.
@@ -46,6 +63,8 @@ struct OpenFile {
     pid: u32,
     path: PathBuf,
     write: bool,
+    /// An open folder: a process can open files relative to it.
+    folder: bool,
     /// Device and inode, where the platform reports them for this open file.
     file: Option<(u64, u64)>,
 }
@@ -68,6 +87,9 @@ pub struct FolderUse {
     pub writing: Vec<(u32, PathBuf)>,
     /// Files inside it mapped writable and shared.
     pub mapped: Vec<(u32, PathBuf)>,
+    /// Folders inside it held open (also listed under reading or writing): a process can
+    /// open any file below one relative to it, whatever the folder's path is now.
+    pub folders: Vec<(u32, PathBuf)>,
     /// Processes that could not be inspected and are not ignored.
     pub unknown: Vec<u32>,
 }
@@ -83,12 +105,19 @@ impl FolderUse {
     }
 
     /// Something could still change bytes in it: a writer, a writable mapping, a working
-    /// directory (relative opens), or an unknown process. The close and byte-check rule.
+    /// directory or an open folder (relative opens), or an unknown process. The close rule.
     pub fn may_write(&self) -> bool {
         !(self.cwd.is_empty()
             && self.writing.is_empty()
             && self.mapped.is_empty()
+            && self.folders.is_empty()
             && self.unknown.is_empty())
+    }
+
+    /// Some process may open files inside it that it doesn't hold yet: a working directory or
+    /// an open folder inside, or an unknown process. The byte check holds a whole item for it.
+    pub fn may_open_inside(&self) -> bool {
+        !(self.cwd.is_empty() && self.folders.is_empty() && self.unknown.is_empty())
     }
 }
 
@@ -96,6 +125,9 @@ impl FolderUse {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileUse {
     pub writing: Vec<u32>,
+    /// Open read-only. On Linux a reader can reopen its descriptor for writing through
+    /// /proc/<pid>/fd, so the byte check holds a file any process has open.
+    pub reading: Vec<u32>,
     pub mapped: Vec<u32>,
     pub unknown: Vec<u32>,
 }
@@ -105,6 +137,79 @@ impl FileUse {
     pub fn in_use(&self) -> bool {
         !(self.writing.is_empty() && self.mapped.is_empty() && self.unknown.is_empty())
     }
+
+    /// Held in any way, read-only included: the byte check's rule, since new writable access
+    /// can't be ruled out while any process holds the file.
+    pub fn held(&self) -> bool {
+        self.in_use() || !self.reading.is_empty()
+    }
+}
+
+/// Why a process's files could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    /// The system refused this user (EPERM or EACCES).
+    Refused,
+    /// Anything else: an unexpected error or a partial answer from a process this user may
+    /// read. Nothing about the process is known.
+    Other,
+}
+
+/// How a process the pass could not read counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Uninspected {
+    /// It may be using anything: callers treat it as in use.
+    Unknown,
+    /// Another user's process: reported in [`Snapshot::others`], not counted as using this
+    /// user's folders.
+    OtherUser,
+    /// An operating-system binary the system protects from inspection (macOS: a platform
+    /// binary under System Integrity Protection) that runs as this user: reported in
+    /// [`Snapshot::system`], not counted. No user code runs in it.
+    System,
+}
+
+/// What is known about a process that could not be read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Refusal<'a> {
+    /// Its user IDs, where they could be read.
+    pub uids: Option<&'a [u32]>,
+    /// The system says it is a protected operating-system binary (macOS: code-signing status
+    /// CS_PLATFORM_BINARY). Always false on Linux.
+    pub platform: bool,
+}
+
+/// The one rule for a process that could not be read (module docs: the limit of this check).
+/// It is another user's only when the policy ignores other users, the system refused the read,
+/// and every one of its user IDs is someone else's. A refused protected system binary of this
+/// user is the system's under the same policy. Anything less is unknown.
+pub fn uninspected(
+    policy: Uninspectable,
+    failure: Failure,
+    me: u32,
+    refusal: Refusal<'_>,
+) -> Uninspected {
+    if policy != Uninspectable::OtherUsersIgnored || failure != Failure::Refused {
+        return Uninspected::Unknown;
+    }
+    match refusal.uids {
+        Some(uids) if !uids.is_empty() && uids.iter().all(|&uid| uid != me) => {
+            Uninspected::OtherUser
+        }
+        Some(uids) if !uids.is_empty() && refusal.platform => Uninspected::System,
+        _ => Uninspected::Unknown,
+    }
+}
+
+impl Snapshot {
+    /// Records a process that could not be read, by the rule.
+    fn uninspected(&mut self, pid: u32, verdict: Uninspected) {
+        match verdict {
+            Uninspected::Unknown => self.unknown.push(pid),
+            Uninspected::OtherUser => self.others.push(pid),
+            Uninspected::System => self.system.push(pid),
+        }
+    }
 }
 
 impl Snapshot {
@@ -113,14 +218,14 @@ impl Snapshot {
         let started = Instant::now();
         let mut snapshot = Self::default();
         imp::collect(&mut snapshot, policy)?;
-        for open in snapshot.open.iter().filter(|open| open.write) {
+        for open in &snapshot.open {
             if let Some(id) = open.file {
-                snapshot
-                    .by_file
-                    .entry(id)
-                    .or_default()
-                    .writing
-                    .push(open.pid);
+                let used = snapshot.by_file.entry(id).or_default();
+                if open.write {
+                    used.writing.push(open.pid);
+                } else {
+                    used.reading.push(open.pid);
+                }
             }
         }
         for mapped in &snapshot.mapped {
@@ -144,7 +249,17 @@ impl Snapshot {
 
     /// Processes that couldn't be inspected and were left out by the policy.
     pub fn ignored(&self) -> usize {
-        self.ignored
+        self.others.len()
+    }
+
+    /// The other users' processes the policy left out, reported rather than counted.
+    pub fn others(&self) -> &[u32] {
+        &self.others
+    }
+
+    /// This user's protected system binaries the policy left out, reported rather than counted.
+    pub fn system(&self) -> &[u32] {
+        &self.system
     }
 
     /// Processes that couldn't be inspected and count as unknown.
@@ -172,6 +287,9 @@ impl Snapshot {
         }
         for open in &self.open {
             if inside(&open.path) {
+                if open.folder {
+                    used.folders.push((open.pid, open.path.clone()));
+                }
                 let list = if open.write {
                     &mut used.writing
                 } else {
@@ -188,12 +306,21 @@ impl Snapshot {
         Ok(used)
     }
 
-    /// Whether the file `meta` describes (from lstat) is open for writing or mapped writable,
-    /// matched by device and inode so a renamed or hard-linked file is still found.
+    /// Whether the file `meta` describes (from lstat) is open or mapped writable, matched by
+    /// device and inode so a renamed or hard-linked file is still found.
     pub fn file(&self, meta: &fs::Metadata) -> FileUse {
-        let mut used = file_id(meta)
-            .and_then(|id| self.by_file.get(&id).cloned())
-            .unwrap_or_default();
+        match file_id(meta) {
+            Some((dev, ino)) => self.file_by_id(dev, ino),
+            None => FileUse {
+                unknown: self.unknown.clone(),
+                ..FileUse::default()
+            },
+        }
+    }
+
+    /// The same, for a device and inode as [`crate::at::Stat`] reports them.
+    pub fn file_by_id(&self, dev: u64, ino: u64) -> FileUse {
+        let mut used = self.by_file.get(&(dev, ino)).cloned().unwrap_or_default();
         used.unknown = self.unknown.clone();
         used
     }
@@ -281,6 +408,8 @@ mod imp {
     const PROC_PIDREGIONPATHINFO2: c_int = 22;
     /// The kernel's FWRITE open flag.
     const FWRITE: u32 = 0x2;
+    /// sys/vnode.h: the vnode type of a folder.
+    const VDIR: c_int = 2;
     const SM_COW: u32 = 1;
     const SM_PRIVATE: u32 = 2;
     const SM_PRIVATE_ALIASED: u32 = 6;
@@ -301,18 +430,35 @@ mod imp {
         (u64::from(stat.vst_dev), stat.vst_ino)
     }
 
-    /// proc_pidinfo into a zeroed `T`; Some only when the kernel filled all of it.
+    /// Stands for a partial or errno-less answer: the call neither worked nor said why.
+    pub(super) const PARTIAL: i32 = -1;
+
+    fn clear_errno() {
+        // SAFETY: __error returns this thread's errno slot, valid for the thread's life.
+        unsafe { *libc::__error() = 0 };
+    }
+
+    /// The errno of a call that returned `read` bytes where `size` were wanted.
+    fn failed(read: c_int) -> i32 {
+        match io::Error::last_os_error().raw_os_error() {
+            Some(errno) if read <= 0 && errno != 0 => errno,
+            _ => PARTIAL,
+        }
+    }
+
+    /// proc_pidinfo into a zeroed `T`; Ok only when the kernel filled all of it.
     fn pidinfo<T>(pid: c_int, flavor: c_int, arg: u64) -> Result<T, i32> {
         // SAFETY: T is one of the plain-data proc_info structs above or in libc, for which
         // all-zero bytes are a valid value.
         let mut info: T = unsafe { zeroed() };
         let size = size_of::<T>() as c_int;
+        clear_errno();
         // SAFETY: `info` is a writable buffer of exactly `size` bytes.
         let read = unsafe { libc::proc_pidinfo(pid, flavor, arg, (&raw mut info).cast(), size) };
         if read == size {
             Ok(info)
         } else {
-            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            Err(failed(read))
         }
     }
 
@@ -344,37 +490,34 @@ mod imp {
             match inspect(snapshot, pid) {
                 Ok(()) => {}
                 Err(libc::ESRCH) => {}
-                Err(_) => {
-                    let uid =
-                        pidinfo::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO, 0)
-                            .map(|info| info.pbsi_uid)
-                            .ok();
-                    if policy == Uninspectable::OtherUsersIgnored
-                        && uid.is_some_and(|uid| uid != me)
-                    {
-                        snapshot.ignored += 1;
-                    } else {
-                        snapshot.unknown.push(pid as u32);
-                    }
+                Err(errno) => {
+                    let uids = uids_of(pid as u32);
+                    let refusal = Refusal {
+                        uids: uids.as_deref(),
+                        platform: platform_binary(pid),
+                    };
+                    let verdict = uninspected(policy, failure_of(errno), me, refusal);
+                    snapshot.uninspected(pid as u32, verdict);
                 }
             }
         }
         Ok(())
     }
 
-    /// Reads one process. Errors are raw errno values: ESRCH means it exited.
+    /// Reads one process. Errors are raw errno values: ESRCH means it exited. Everything is
+    /// read before anything is recorded, so a process that fails halfway is wholly unknown.
     fn inspect(snapshot: &mut Snapshot, pid: c_int) -> Result<(), i32> {
         let vnodes = pidinfo::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO, 0)?;
         let cwd = path_of(&vnodes.pvi_cdir);
-        if !cwd.as_os_str().is_empty() {
-            snapshot.cwds.push((pid as u32, cwd));
-        }
+        let mut open = Vec::new();
+        let mut mapped = Vec::new();
 
+        clear_errno();
         // SAFETY: a null buffer asks only for the size the list needs now.
         let bytes =
             unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
         if bytes <= 0 {
-            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            return Err(failed(bytes));
         }
         let entry = size_of::<libc::proc_fdinfo>();
         // Room for descriptors opened between the two calls.
@@ -396,7 +539,7 @@ mod imp {
             written
         };
         if written <= 0 {
-            return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            return Err(failed(written));
         }
         for fd in &fds {
             if fd.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
@@ -407,6 +550,7 @@ mod imp {
                 unsafe { zeroed() }
             };
             let size = size_of::<VnodeFdInfoWithPath>() as c_int;
+            clear_errno();
             // SAFETY: `info` is a writable buffer of exactly `size` bytes.
             let read = unsafe {
                 libc::proc_pidfdinfo(
@@ -417,29 +561,39 @@ mod imp {
                     size,
                 )
             };
-            // A descriptor closed since the list was read is simply gone.
             if read != size {
-                continue;
+                match failed(read) {
+                    // Closed since the list was read, or no longer a file: gone.
+                    errno if fd_gone(errno) => continue,
+                    errno => return Err(errno),
+                }
             }
-            snapshot.open.push(OpenFile {
+            open.push(OpenFile {
                 pid: pid as u32,
                 path: path_of(&info.pvip),
                 write: info.pfi.fi_openflags & FWRITE != 0,
+                folder: info.pvip.vip_vi.vi_type == VDIR,
                 file: Some(id_of(&info.pvip)),
             });
         }
 
         let mut address = 0u64;
-        while let Ok(region) =
-            pidinfo::<ProcRegionWithPathInfo>(pid, PROC_PIDREGIONPATHINFO2, address)
-        {
+        loop {
+            let region =
+                match pidinfo::<ProcRegionWithPathInfo>(pid, PROC_PIDREGIONPATHINFO2, address) {
+                    Ok(region) => region,
+                    // The kernel answers EINVAL when no file-backed region lies at or past the
+                    // address: the end of the list. Anything else leaves the list unread.
+                    Err(libc::EINVAL) => break,
+                    Err(errno) => return Err(errno),
+                };
             let info = &region.prp_prinfo;
             let shared = !matches!(
                 info.pri_share_mode,
                 SM_COW | SM_PRIVATE | SM_PRIVATE_ALIASED
             );
             if info.pri_protection & libc::VM_PROT_WRITE as u32 != 0 && shared {
-                snapshot.mapped.push(MappedFile {
+                mapped.push(MappedFile {
                     pid: pid as u32,
                     path: path_of(&region.prp_vip),
                     file: Some(id_of(&region.prp_vip)),
@@ -447,11 +601,60 @@ mod imp {
             }
             let next = info.pri_address.saturating_add(info.pri_size);
             if next <= address {
-                break;
+                return Err(PARTIAL);
             }
             address = next;
         }
+        if !cwd.as_os_str().is_empty() {
+            snapshot.cwds.push((pid as u32, cwd));
+        }
+        snapshot.open.extend(open);
+        snapshot.mapped.extend(mapped);
         Ok(())
+    }
+
+    /// A process's effective, real and saved user IDs, if they can be read.
+    pub fn uids_of(pid: u32) -> Option<Vec<u32>> {
+        pidinfo::<libc::proc_bsdshortinfo>(pid as c_int, libc::PROC_PIDT_SHORTBSDINFO, 0)
+            .map(|info| vec![info.pbsi_uid, info.pbsi_ruid, info.pbsi_svuid])
+            .ok()
+    }
+
+    unsafe extern "C" {
+        fn csops(pid: c_int, ops: u32, useraddr: *mut c_void, usersize: usize) -> c_int;
+    }
+
+    /// The process runs an Apple platform binary (code-signing status CS_PLATFORM_BINARY):
+    /// operating-system code that System Integrity Protection keeps other code out of.
+    fn platform_binary(pid: c_int) -> bool {
+        const CS_OPS_STATUS: u32 = 0;
+        const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+        let mut flags = 0u32;
+        // SAFETY: CS_OPS_STATUS writes one u32 into `flags`, whose size is passed.
+        let done = unsafe {
+            csops(
+                pid,
+                CS_OPS_STATUS,
+                (&raw mut flags).cast(),
+                size_of::<u32>(),
+            )
+        };
+        done == 0 && flags & CS_PLATFORM_BINARY != 0
+    }
+
+    /// A per-descriptor query that failed because the descriptor is closed (EBADF) or now names
+    /// something other than a file (ENOTSUP): a confirmed closure.
+    fn fd_gone(errno: i32) -> bool {
+        matches!(errno, libc::EBADF | libc::ENOTSUP)
+    }
+
+    /// A refusal names missing credentials; everything else is an unknown failure.
+    fn failure_of(errno: i32) -> Failure {
+        if matches!(errno, libc::EPERM | libc::EACCES) {
+            Failure::Refused
+        } else {
+            Failure::Other
+        }
     }
 }
 
@@ -477,19 +680,32 @@ mod imp {
             match inspect(snapshot, pid, &base) {
                 Ok(()) => {}
                 Err(error) if gone(&error) => {}
-                Err(_) => {
-                    let uid = fs::metadata(&base).map(|meta| meta.uid()).ok();
-                    if policy == Uninspectable::OtherUsersIgnored
-                        && uid.is_some_and(|uid| uid != me)
+                Err(error) => {
+                    let uids = uids_of(pid);
+                    let failure = if error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(libc::EPERM)
                     {
-                        snapshot.ignored += 1;
+                        Failure::Refused
                     } else {
-                        snapshot.unknown.push(pid);
-                    }
+                        Failure::Other
+                    };
+                    let refusal = Refusal {
+                        uids: uids.as_deref(),
+                        platform: false,
+                    };
+                    let verdict = uninspected(policy, failure, me, refusal);
+                    snapshot.uninspected(pid, verdict);
                 }
             }
         }
         Ok(())
+    }
+
+    /// A process's real, effective, saved and filesystem user IDs, if they can be read.
+    pub fn uids_of(pid: u32) -> Option<Vec<u32>> {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|status| text::status_uids(&status))
     }
 
     /// The process exited while it was being read.
@@ -522,62 +738,32 @@ mod imp {
                 Err(error) if gone(&error) => continue,
                 Err(error) => return Err(error),
             };
-            let flags = info
-                .lines()
-                .find_map(|line| line.strip_prefix("flags:"))
-                .and_then(|flags| i64::from_str_radix(flags.trim(), 8).ok())
-                .unwrap_or(0);
-            let write = matches!(flags & i64::from(libc::O_ACCMODE), 1 | 2);
-            // Only writers need their device and inode: the file check asks only about them.
-            let file = if write {
-                fs::metadata(fd.path())
-                    .ok()
-                    .map(|meta| (meta.dev(), meta.ino()))
-            } else {
-                None
+            let write = text::fdinfo_writes(&info)?;
+            // Every holder's device and inode: the byte check asks about readers too, since a
+            // reader can reopen its descriptor for writing through /proc.
+            let meta = match fs::metadata(fd.path()) {
+                Ok(meta) => meta,
+                Err(error) if gone(&error) => continue,
+                Err(error) => return Err(error),
             };
             open.push(OpenFile {
                 pid,
                 path: strip_deleted(target),
                 write,
-                file,
+                folder: meta.is_dir(),
+                file: Some((meta.dev(), meta.ino())),
             });
         }
         let maps = fs::read_to_string(base.join("maps"))?;
         let mut mapped = Vec::new();
         for line in maps.lines() {
-            // address perms offset dev inode, single spaces, then the padded path.
-            let mut fields = line.splitn(6, ' ');
-            let (Some(_), Some(perms), Some(_), Some(dev), Some(inode), Some(path)) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next(),
-            ) else {
-                continue;
-            };
-            let perms = perms.as_bytes();
-            if perms.len() < 4 || perms[1] != b'w' || perms[3] != b's' {
-                continue;
+            if let Some(map) = text::shared_writable_map(line)? {
+                mapped.push(MappedFile {
+                    pid,
+                    path: strip_deleted(PathBuf::from(map.path)),
+                    file: Some((libc::makedev(map.major, map.minor), map.inode)),
+                });
             }
-            let Ok(inode) = inode.parse::<u64>() else {
-                continue;
-            };
-            if inode == 0 {
-                continue;
-            }
-            let file = dev.split_once(':').and_then(|(major, minor)| {
-                let major = u32::from_str_radix(major, 16).ok()?;
-                let minor = u32::from_str_radix(minor, 16).ok()?;
-                Some((libc::makedev(major, minor), inode))
-            });
-            mapped.push(MappedFile {
-                pid,
-                path: strip_deleted(PathBuf::from(path.trim_start())),
-                file,
-            });
         }
         snapshot.cwds.push((pid, strip_deleted(cwd)));
         snapshot.open.extend(open);
@@ -597,6 +783,92 @@ mod imp {
     }
 }
 
+/// The /proc text formats Linux reports, parsed strictly: a line that doesn't read as the
+/// format says is an error (the process becomes unknown), never skipped. Plain text, so these
+/// run and are tested on every platform.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+mod text {
+    use std::io;
+
+    fn invalid(what: &str, line: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{what}: {line:?}"))
+    }
+
+    /// Whether /proc/<pid>/fdinfo/<fd> says the descriptor was opened for writing.
+    pub fn fdinfo_writes(info: &str) -> io::Result<bool> {
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .ok_or_else(|| invalid("fdinfo without flags", info))?;
+        let flags =
+            i64::from_str_radix(flags.trim(), 8).map_err(|_| invalid("fdinfo flags", flags))?;
+        // O_ACCMODE is 3: 1 is O_WRONLY, 2 is O_RDWR.
+        Ok(matches!(flags & 3, 1 | 2))
+    }
+
+    /// The real, effective, saved and filesystem user IDs from /proc/<pid>/status.
+    pub fn status_uids(status: &str) -> Option<Vec<u32>> {
+        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        let uids: Vec<u32> = line
+            .split_whitespace()
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        (uids.len() == 4).then_some(uids)
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    pub struct Map<'a> {
+        pub major: u32,
+        pub minor: u32,
+        pub inode: u64,
+        pub path: &'a str,
+    }
+
+    /// One /proc/<pid>/maps line, if it is a shared writable mapping of a file.
+    pub fn shared_writable_map(line: &str) -> io::Result<Option<Map<'_>>> {
+        // address perms offset dev inode, single spaces, then the padded path (may be empty).
+        let mut fields = line.splitn(6, ' ');
+        let (Some(_), Some(perms), Some(_), Some(dev), Some(inode)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(invalid("maps line", line));
+        };
+        let path = fields.next().unwrap_or("").trim_start();
+        let perms = perms.as_bytes();
+        if perms.len() < 4 {
+            return Err(invalid("maps permissions", line));
+        }
+        if perms[1] != b'w' || perms[3] != b's' {
+            return Ok(None);
+        }
+        let inode: u64 = inode.parse().map_err(|_| invalid("maps inode", line))?;
+        if inode == 0 {
+            // Shared anonymous memory: no file behind it.
+            return Ok(None);
+        }
+        let (major, minor) = dev
+            .split_once(':')
+            .and_then(|(major, minor)| {
+                Some((
+                    u32::from_str_radix(major, 16).ok()?,
+                    u32::from_str_radix(minor, 16).ok()?,
+                ))
+            })
+            .ok_or_else(|| invalid("maps device", line))?;
+        Ok(Some(Map {
+            major,
+            minor,
+            inode,
+            path,
+        }))
+    }
+}
+
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 mod imp {
     use super::*;
@@ -606,6 +878,10 @@ mod imp {
     pub fn collect(snapshot: &mut Snapshot, _policy: Uninspectable) -> io::Result<()> {
         snapshot.unknown.push(0);
         Ok(())
+    }
+
+    pub fn uids_of(_pid: u32) -> Option<Vec<u32>> {
+        None
     }
 }
 
