@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +18,7 @@ const probe = (name: string, seconds = 1) =>
   `echo "${name} start" >> ${dir}/runs; sleep ${seconds}; echo "${name} end" >> ${dir}/runs; echo "create p50_ms=1.00"`;
 
 function run(cmd: string, env: Record<string, string> = {}) {
-  const child = Bun.spawn(["bash", script, "bash", "-c", cmd], {
+  const child = Bun.spawn([Bun.which("bash")!, script, "bash", "-c", cmd], {
     env: { ...process.env, JAVELIN_QUIET_LOCK: lock, JAVELIN_QUIET_MAX_LOAD: "100000", ...env },
     stdout: "pipe",
     stderr: "pipe",
@@ -81,7 +81,41 @@ test("a symlink at the lock path refuses and its target is left alone", async ()
   const r = await run(probe("a", 0));
   expect(r.code).toBe(75);
   expect(r.out).toBe("");
+  expect(r.err).toContain("cannot open");
   expect(readFileSync(target, "utf8")).toBe("keep\n");
+});
+
+test("a probe that reuses fd 3 still holds the lock", async () => {
+  const first = run("exec 3>/dev/null; sleep 2");
+  await Bun.sleep(500);
+  const second = await run(probe("b", 0));
+  expect(second.code).toBe(75);
+  expect(second.err).toContain("host busy: another timing run");
+  expect((await first).code).toBe(0);
+});
+
+test("a FIFO at the lock path refuses instead of hanging", async () => {
+  expect(Bun.spawnSync(["mkfifo", lock]).exitCode).toBe(0);
+  const r = await run(probe("a", 0));
+  expect(r.code).toBe(75);
+  expect(r.err).toContain("is not a regular file");
+}, 4000);
+
+// macOS reads the load from sysctl; Linux from /proc/loadavg, which neither case can break.
+test.if(process.platform === "darwin")("a load average that cannot be read refuses", async () => {
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  for (const tool of ["bash", "perl", "getconf"]) symlinkSync(Bun.which(tool)!, join(bin, tool));
+  const r = await run(probe("a", 0), { PATH: bin });
+  expect(r.code).toBe(75);
+  expect(r.err).toContain("host busy: cannot read the load average");
+  expect(existsSync(join(dir, "runs"))).toBe(false);
+});
+
+test.if(process.platform === "darwin")("a comma-decimal locale still reads the load average", async () => {
+  const r = await run(probe("a", 0), { LC_ALL: "de_DE.UTF-8" });
+  expect(r.code).toBe(0);
+  expect(r.out).toBe("create p50_ms=1.00\n");
 });
 
 test("the probe's exit status passes through", async () => {

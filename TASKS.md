@@ -223,7 +223,8 @@ every push (`.buildkite/pipeline.yml`).
 - [x] `tools/quiet-host.sh`: one host-wide flock (held by the probe itself, so a dead
   run leaves none) and a load-average limit; refuses with exit 75 `host busy` instead of reporting
   a timing taken under contention. Tests: `tools/ci/quiet-host.test.ts` (two probes at once,
-  wait mode, load refusal, leftover lock file, lock kept by the probe's children). Found: VCS wave timings (#222, #241, #203)
+  wait mode, load refusal, leftover lock file, lock kept by the probe's children, a probe
+  reusing fd 3, a FIFO at the lock path, unreadable load, comma-decimal locale). Found: VCS wave timings (#222, #241, #203)
   were invalidated by other agents' runs on the same Mac.
 - [ ] Probe scripts on the VCS branches (`tools/vcs-probes/{layers,capture,journal,model,
   log,sender,trash}.sh`, not on main yet) `exec` their probe through `tools/quiet-host.sh`

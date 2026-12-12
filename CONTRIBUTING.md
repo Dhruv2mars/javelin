@@ -74,7 +74,7 @@ tools/quiet-host.sh cargo test --locked --release --test publish_bench -- --igno
 
 It takes one host-wide lock, held until the probe and everything it started exit, and refuses (exit 75, `host busy`) when another timing run
 holds it or the load average is above the CPU count, so a timing it prints was taken with
-the host to itself. `JAVELIN_QUIET_WAIT=SECONDS` waits instead of refusing at once. CI's
+the host to itself. The probe holds the lock on fd 200, so it must not close or reuse that fd. `JAVELIN_QUIET_WAIT=SECONDS` waits instead of refusing at once. CI's
 bench jobs run on runners of their own and do not need it.
 
 ## Commits and pull requests
